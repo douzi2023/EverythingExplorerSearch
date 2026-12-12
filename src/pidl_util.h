@@ -10,7 +10,8 @@
 
 namespace ees {
 
-constexpr uint32_t kPidlMagic = 0x45455332; // 'EES2'
+constexpr uint32_t kPidlMagic = 0x45455333; // 'EES3'
+constexpr uint32_t kMaxPidlStringChars = 0x7000;
 
 enum class PidlItemType : uint16_t {
     QueryFolder = 1,
@@ -24,8 +25,10 @@ struct QueryFolderItemData {
     uint16_t type;       // PidlItemType::QueryFolder
     uint32_t queryChars; // wchar count excluding null
     uint32_t titleChars; // wchar count excluding null
+    uint32_t scopeChars; // wchar count excluding null
     // followed by wchar_t query[queryChars + 1]
     // followed by wchar_t title[titleChars + 1]
+    // followed by wchar_t scope[scopeChars + 1]
 };
 
 struct ResultItemData {
@@ -53,10 +56,19 @@ inline bool IsValidPidlItem(PCUITEMID_CHILD pidl, PidlItemType expectedType) {
     return magic == kPidlMagic && type == static_cast<uint16_t>(expectedType);
 }
 
-inline PITEMID_CHILD CreateQueryFolderChildPidl(const std::wstring& query, const std::wstring& title) {
+inline PITEMID_CHILD CreateQueryFolderChildPidl(
+    const std::wstring& query,
+    const std::wstring& title,
+    const std::wstring& scopeDir = {}) {
+    if (query.size() > kMaxPidlStringChars ||
+        title.size() > kMaxPidlStringChars ||
+        scopeDir.size() > kMaxPidlStringChars) {
+        return nullptr;
+    }
     const size_t queryBytes = (query.size() + 1) * sizeof(wchar_t);
     const size_t titleBytes = (title.size() + 1) * sizeof(wchar_t);
-    const size_t itemSize = sizeof(QueryFolderItemData) + queryBytes + titleBytes;
+    const size_t scopeBytes = (scopeDir.size() + 1) * sizeof(wchar_t);
+    const size_t itemSize = sizeof(QueryFolderItemData) + queryBytes + titleBytes + scopeBytes;
     if (itemSize > 0xFF00) {
         return nullptr;
     }
@@ -73,14 +85,23 @@ inline PITEMID_CHILD CreateQueryFolderChildPidl(const std::wstring& query, const
     hdr->type = static_cast<uint16_t>(PidlItemType::QueryFolder);
     hdr->queryChars = static_cast<uint32_t>(query.size());
     hdr->titleChars = static_cast<uint32_t>(title.size());
+    hdr->scopeChars = static_cast<uint32_t>(scopeDir.size());
 
-    std::memcpy(mem + sizeof(QueryFolderItemData), query.c_str(), queryBytes);
-    std::memcpy(mem + sizeof(QueryFolderItemData) + queryBytes, title.c_str(), titleBytes);
+    size_t offset = sizeof(QueryFolderItemData);
+    std::memcpy(mem + offset, query.c_str(), queryBytes);
+    offset += queryBytes;
+    std::memcpy(mem + offset, title.c_str(), titleBytes);
+    offset += titleBytes;
+    std::memcpy(mem + offset, scopeDir.c_str(), scopeBytes);
 
     return reinterpret_cast<PITEMID_CHILD>(mem);
 }
 
-inline bool ParseQueryFolderChildPidl(PCUITEMID_CHILD pidl, std::wstring& outQuery, std::wstring& outTitle) {
+inline bool ParseQueryFolderChildPidl(
+    PCUITEMID_CHILD pidl,
+    std::wstring& outQuery,
+    std::wstring& outTitle,
+    std::wstring* outScope = nullptr) {
     if (!IsValidPidlItem(pidl, PidlItemType::QueryFolder)) {
         return false;
     }
@@ -88,19 +109,34 @@ inline bool ParseQueryFolderChildPidl(PCUITEMID_CHILD pidl, std::wstring& outQue
         return false;
     }
     const auto* hdr = reinterpret_cast<const QueryFolderItemData*>(pidl);
+    if (hdr->queryChars > kMaxPidlStringChars ||
+        hdr->titleChars > kMaxPidlStringChars ||
+        hdr->scopeChars > kMaxPidlStringChars) {
+        return false;
+    }
     const size_t queryBytes = (static_cast<size_t>(hdr->queryChars) + 1) * sizeof(wchar_t);
     const size_t titleBytes = (static_cast<size_t>(hdr->titleChars) + 1) * sizeof(wchar_t);
-    if (sizeof(QueryFolderItemData) + queryBytes + titleBytes > hdr->cb) {
+    const size_t scopeBytes = (static_cast<size_t>(hdr->scopeChars) + 1) * sizeof(wchar_t);
+    if (sizeof(QueryFolderItemData) + queryBytes + titleBytes + scopeBytes > hdr->cb) {
         return false;
     }
 
     const BYTE* base = reinterpret_cast<const BYTE*>(pidl);
-    outQuery.assign(reinterpret_cast<const wchar_t*>(base + sizeof(QueryFolderItemData)), hdr->queryChars);
-    outTitle.assign(reinterpret_cast<const wchar_t*>(base + sizeof(QueryFolderItemData) + queryBytes), hdr->titleChars);
+    size_t offset = sizeof(QueryFolderItemData);
+    outQuery.assign(reinterpret_cast<const wchar_t*>(base + offset), hdr->queryChars);
+    offset += queryBytes;
+    outTitle.assign(reinterpret_cast<const wchar_t*>(base + offset), hdr->titleChars);
+    offset += titleBytes;
+    if (outScope) {
+        outScope->assign(reinterpret_cast<const wchar_t*>(base + offset), hdr->scopeChars);
+    }
     return true;
 }
 
 inline PITEMID_CHILD CreateResultItemChildPidl(const SearchResultItem& item) {
+    if (item.fullPath.size() > kMaxPidlStringChars) {
+        return nullptr;
+    }
     const size_t pathBytes = (item.fullPath.size() + 1) * sizeof(wchar_t);
     const size_t itemSize = sizeof(ResultItemData) + pathBytes;
     if (itemSize > 0xFF00) {
@@ -135,6 +171,9 @@ inline bool ParseResultItemChildPidl(PCUITEMID_CHILD pidl, SearchResultItem& out
         return false;
     }
     const auto* hdr = reinterpret_cast<const ResultItemData*>(pidl);
+    if (hdr->pathChars > kMaxPidlStringChars) {
+        return false;
+    }
     const size_t pathBytes = (static_cast<size_t>(hdr->pathChars) + 1) * sizeof(wchar_t);
     if (sizeof(ResultItemData) + pathBytes > hdr->cb) {
         return false;

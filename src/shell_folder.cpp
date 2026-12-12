@@ -7,6 +7,7 @@
 #include <propkey.h>
 #include <propvarutil.h>
 #include <shellapi.h>
+#include <shlguid.h>
 #include <shlwapi.h>
 #include <strsafe.h>
 #include <algorithm>
@@ -15,6 +16,12 @@
 namespace ees {
 
 namespace {
+
+// Windows Shell internal IFolderType interface ({053b4a86-0dc9-40a3-b7ed-bc6a2e951f48})
+// Used by Explorer/DefView to determine the FolderType template and Ribbon contextual tabs.
+struct __declspec(uuid("053b4a86-0dc9-40a3-b7ed-bc6a2e951f48")) IFolderType : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetFolderType(FOLDERTYPEID* pftid) = 0;
+};
 
 enum ColumnIndex : UINT {
     kColName = 0,
@@ -150,10 +157,21 @@ private:
     size_t m_index = 0;
 };
 
-class CEverythingSearchFolder final : public IShellFolder2, public IPersistFolder2 {
+class CEverythingSearchFolder final
+    : public IShellFolder2,
+      public IPersistFolder2,
+      public IExplorerPaneVisibility,
+      public IFolderType {
 public:
-    CEverythingSearchFolder(bool isQueryNode = false, std::wstring query = {}, std::wstring title = {})
-        : m_isQueryNode(isQueryNode), m_query(std::move(query)), m_title(std::move(title)) {
+    CEverythingSearchFolder(
+        bool isQueryNode = false,
+        std::wstring query = {},
+        std::wstring title = {},
+        std::wstring scopeDir = {})
+        : m_isQueryNode(isQueryNode),
+          m_query(std::move(query)),
+          m_title(std::move(title)),
+          m_scopeDir(std::move(scopeDir)) {
         DllAddRef();
     }
 
@@ -178,6 +196,16 @@ public:
             IsEqualIID(riid, IID_IPersistFolder) ||
             IsEqualIID(riid, IID_IPersistFolder2)) {
             *ppv = static_cast<IPersistFolder2*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(riid, IID_IExplorerPaneVisibility)) {
+            *ppv = static_cast<IExplorerPaneVisibility*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(riid, __uuidof(IFolderType))) {
+            *ppv = static_cast<IFolderType*>(this);
             AddRef();
             return S_OK;
         }
@@ -224,6 +252,24 @@ public:
         }
         *ppidl = ILCloneFull(m_pidlRoot);
         return *ppidl ? S_OK : E_OUTOFMEMORY;
+    }
+
+    // IExplorerPaneVisibility — opt into the native Windows 10 Explorer Ribbon
+    IFACEMETHODIMP GetPaneState(REFEXPLORERPANE ep, EXPLORERPANESTATE* peps) override {
+        if (!peps) return E_POINTER;
+        if (IsEqualGUID(ep, EP_Ribbon)) {
+            *peps = EPS_DEFAULT_ON | EPS_FORCE;
+            return S_OK;
+        }
+        *peps = EPS_DONTCARE;
+        return S_OK;
+    }
+
+    // IFolderType — report GenericSearchResults so Explorer applies Search Results template/Ribbon
+    IFACEMETHODIMP GetFolderType(FOLDERTYPEID* pftid) override {
+        if (!pftid) return E_POINTER;
+        *pftid = m_isQueryNode ? FOLDERTYPEID_GenericSearchResults : FOLDERTYPEID_Generic;
+        return S_OK;
     }
 
     // IShellFolder
@@ -283,16 +329,20 @@ public:
 
         // Handle QueryFolder child under root
         if (!m_isQueryNode) {
-            std::wstring query, title;
-            if (ParseQueryFolderChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl), query, title)) {
-                auto* sub = new (std::nothrow) CEverythingSearchFolder(true, query, title);
+            std::wstring query, title, scopeDir;
+            if (ParseQueryFolderChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl), query, title, &scopeDir)) {
+                auto* sub = new (std::nothrow) CEverythingSearchFolder(true, query, title, scopeDir);
                 if (!sub) return E_OUTOFMEMORY;
 
                 if (m_pidlRoot) {
-                    PIDLIST_ABSOLUTE full = ILCombine(m_pidlRoot, pidl);
-                    if (full) {
-                        sub->Initialize(full);
-                        ILFree(full);
+                    PITEMID_CHILD first = ILCloneFirst(pidl);
+                    if (first) {
+                        PIDLIST_ABSOLUTE full = ILCombine(m_pidlRoot, first);
+                        ILFree(first);
+                        if (full) {
+                            sub->Initialize(full);
+                            ILFree(full);
+                        }
                     }
                 }
 
@@ -357,6 +407,9 @@ public:
                 case kColSize:
                     cmp = (a.fileSize < b.fileSize) ? -1 : ((a.fileSize > b.fileSize) ? 1 : 0);
                     break;
+                case kColType:
+                    cmp = StrCmpLogicalW(GetFileTypeText(a).c_str(), GetFileTypeText(b).c_str());
+                    break;
                 case kColName:
                 default:
                     cmp = StrCmpLogicalW(a.fileName.c_str(), b.fileName.c_str());
@@ -392,6 +445,18 @@ public:
                 *ppv = psv;
             }
             return hr;
+        }
+        if (IsEqualIID(riid, IID_IExplorerPaneVisibility)) {
+            *ppv = static_cast<IExplorerPaneVisibility*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(riid, IID_IContextMenu)) {
+            DEFCONTEXTMENU dcm{};
+            dcm.hwnd = hwndOwner;
+            dcm.pidlFolder = m_pidlRoot;
+            dcm.psf = static_cast<IShellFolder*>(this);
+            return SHCreateDefaultContextMenu(&dcm, riid, ppv);
         }
         return E_NOINTERFACE;
     }
@@ -460,28 +525,133 @@ public:
             return E_NOINTERFACE;
         }
 
-        // Delegate UI objects (IExtractIconW, IContextMenu, IDataObject, IQueryInfo, etc.)
-        // for the first item directly to its real parent filesystem IShellFolder.
-        // This gives 100% native icons, double-click open, and full context menu!
-        SearchResultItem item{};
-        if (ParseResultItemChildPidl(apidl[0], item)) {
+        // Resolve all selected ResultItems to real filesystem absolute PIDLs
+        std::vector<PIDLIST_ABSOLUTE> realPidls;
+        realPidls.reserve(cidl);
+        std::wstring firstParentDir;
+        bool sameParent = true;
+        bool allFolders = true;
+
+        for (UINT i = 0; i < cidl; ++i) {
+            SearchResultItem item{};
+            if (!ParseResultItemChildPidl(apidl[i], item)) {
+                continue;
+            }
             PIDLIST_ABSOLUTE realPidl = nullptr;
-            HRESULT hr = SHParseDisplayName(item.fullPath.c_str(), nullptr, &realPidl, 0, nullptr);
-            if (SUCCEEDED(hr) && realPidl) {
-                IShellFolder* realParent = nullptr;
-                PCUITEMID_CHILD realChild = nullptr;
-                hr = SHBindToParent(realPidl, IID_PPV_ARGS(&realParent), &realChild);
-                if (SUCCEEDED(hr) && realParent && realChild) {
-                    hr = realParent->GetUIObjectOf(hwndOwner, 1, &realChild, riid, rgfReserved, ppv);
-                    realParent->Release();
+            if (SUCCEEDED(SHParseDisplayName(item.fullPath.c_str(), nullptr, &realPidl, 0, nullptr)) && realPidl) {
+                if (realPidls.empty()) {
+                    firstParentDir = item.folderPath;
+                } else if (_wcsicmp(firstParentDir.c_str(), item.folderPath.c_str()) != 0) {
+                    sameParent = false;
                 }
-                ILFree(realPidl);
-                return hr;
+                if (!item.isFolder) {
+                    allFolders = false;
+                }
+                realPidls.push_back(realPidl);
+            }
+        }
+
+        if (realPidls.empty()) {
+            return E_NOINTERFACE;
+        }
+
+        auto freeRealPidls = [&]() {
+            for (auto* p : realPidls) {
+                if (p) ILFree(p);
+            }
+            realPidls.clear();
+        };
+
+        // Single item or multiple items from the SAME real folder:
+        // Delegate directly to the real parent IShellFolder for 100% native UI objects.
+        if (realPidls.size() == 1 || sameParent) {
+            IShellFolder* realParent = nullptr;
+            HRESULT hr = SHBindToParent(realPidls[0], IID_PPV_ARGS(&realParent), nullptr);
+            if (SUCCEEDED(hr) && realParent) {
+                std::vector<PCUITEMID_CHILD> realChildren;
+                realChildren.reserve(realPidls.size());
+                for (auto* p : realPidls) {
+                    realChildren.push_back(ILFindLastID(p));
+                }
+                hr = realParent->GetUIObjectOf(
+                    hwndOwner,
+                    static_cast<UINT>(realChildren.size()),
+                    realChildren.data(),
+                    riid, rgfReserved, ppv);
+                realParent->Release();
+            }
+            freeRealPidls();
+            return hr;
+        }
+
+        // Multiple items spanning DIFFERENT folders:
+        // Use IShellItemArray for native multi-folder IDataObject (Copy/Cut/Drag/Delete/Properties),
+        // and SHCreateDefaultContextMenu backed by our multi-folder IDataObject for context menus.
+        if (IsEqualIID(riid, IID_IDataObject)) {
+            IShellItemArray* sia = nullptr;
+            HRESULT hr = SHCreateShellItemArrayFromIDLists(
+                static_cast<UINT>(realPidls.size()),
+                const_cast<PCIDLIST_ABSOLUTE_ARRAY>(realPidls.data()),
+                &sia);
+            if (SUCCEEDED(hr) && sia) {
+                hr = sia->BindToHandler(nullptr, BHID_DataObject, riid, ppv);
+                sia->Release();
+            }
+            freeRealPidls();
+            return hr;
+        }
+
+        if (IsEqualIID(riid, IID_IContextMenu) ||
+            IsEqualIID(riid, IID_IContextMenu2) ||
+            IsEqualIID(riid, IID_IContextMenu3)) {
+            freeRealPidls();
+
+            HKEY hKeys[2]{};
+            UINT cKeys = 0;
+            const wchar_t* primaryKey = allFolders ? L"Directory" : L"*";
+            if (RegOpenKeyExW(HKEY_CLASSES_ROOT, primaryKey, 0, KEY_READ, &hKeys[cKeys]) == ERROR_SUCCESS) {
+                ++cKeys;
+            }
+            if (RegOpenKeyExW(HKEY_CLASSES_ROOT, L"AllFilesystemObjects", 0, KEY_READ, &hKeys[cKeys]) == ERROR_SUCCESS) {
+                ++cKeys;
+            }
+
+            DEFCONTEXTMENU dcm{};
+            dcm.hwnd = hwndOwner;
+            dcm.pidlFolder = m_pidlRoot;
+            dcm.psf = static_cast<IShellFolder*>(this);
+            dcm.cidl = cidl;
+            dcm.apidl = apidl;
+            dcm.cKeys = cKeys;
+            dcm.aKeys = cKeys ? hKeys : nullptr;
+            HRESULT hr = SHCreateDefaultContextMenu(&dcm, riid, ppv);
+            for (UINT i = 0; i < cKeys; ++i) {
+                RegCloseKey(hKeys[i]);
             }
             return hr;
         }
 
-        return E_NOINTERFACE;
+        if (IsEqualIID(riid, IID_IQueryAssociations)) {
+            freeRealPidls();
+            ASSOCIATIONELEMENT elems[2]{};
+            UINT count = 0;
+            elems[count++].ac = allFolders ? ASSOCCLASS_FOLDER : ASSOCCLASS_STAR;
+            elems[count].ac = ASSOCCLASS_PROGID_STR;
+            elems[count].pszClass = L"AllFilesystemObjects";
+            ++count;
+            return AssocCreateForClasses(elems, count, riid, ppv);
+        }
+
+        // Other interfaces (e.g. IQueryInfo): fall back to first item's real parent
+        IShellFolder* realParent = nullptr;
+        PCUITEMID_CHILD realChild = nullptr;
+        HRESULT hr = SHBindToParent(realPidls[0], IID_PPV_ARGS(&realParent), &realChild);
+        if (SUCCEEDED(hr) && realParent && realChild) {
+            hr = realParent->GetUIObjectOf(hwndOwner, 1, &realChild, riid, rgfReserved, ppv);
+            realParent->Release();
+        }
+        freeRealPidls();
+        return hr;
     }
 
     IFACEMETHODIMP GetDisplayNameOf(
@@ -662,6 +832,7 @@ private:
     bool m_isQueryNode = false;
     std::wstring m_query;
     std::wstring m_title;
+    std::wstring m_scopeDir;
 };
 
 } // namespace
@@ -688,7 +859,7 @@ PIDLIST_ABSOLUTE CreateEverythingSearchAbsolutePidl(
 
     std::wstring query = BuildEverythingQuery(scopeDir, keyword);
     std::wstring title = L"Everything: " + (keyword.empty() ? scopeDir : keyword);
-    PITEMID_CHILD childPidl = CreateQueryFolderChildPidl(query, title);
+    PITEMID_CHILD childPidl = CreateQueryFolderChildPidl(query, title, scopeDir);
     if (!childPidl) {
         ILFree(rootPidl);
         return nullptr;

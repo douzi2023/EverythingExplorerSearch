@@ -1,18 +1,16 @@
 ﻿#include "search_hook.h"
+#include "common_guids.h"
 #include "everything_ipc.h"
 #include "log.h"
+#include "pidl_util.h"
 #include "shell_folder.h"
 
 #include <MinHook.h>
 #include <windows.h>
-#include <exdisp.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <structuredquery.h>
-#include <structuredquerycondition.h>
 #include <atomic>
-#include <set>
-#include <mutex>
+#include <cwctype>
 #include <string>
 #include <vector>
 
@@ -21,47 +19,42 @@ namespace ees {
 namespace {
 
 std::atomic<bool> g_hooksInstalled{false};
+std::atomic<bool> g_browseHooked{false};
+std::atomic<bool> g_stopWatcher{false};
 thread_local bool g_inHook = false;
 
-using PfnSHParseDisplayName = HRESULT(WINAPI*)(
-    PCWSTR pszName, IBindCtx* pbc, PIDLIST_ABSOLUTE* ppidl,
-    SFGAOF sfgaoIn, SFGAOF* psfgaoOut);
-
-using PfnSHCreateItemFromParsingName = HRESULT(WINAPI*)(
-    PCWSTR pszPath, IBindCtx* pbc, REFIID riid, void** ppv);
-
-using PfnCoCreateInstance = HRESULT(WINAPI*)(
-    REFCLSID rclsid, LPUNKNOWN pUnkOuter, DWORD dwClsContext,
-    REFIID riid, LPVOID* ppv);
-
-using PfnSHCoCreateInstance = HRESULT(WINAPI*)(
-    PCWSTR pszCLSID, const CLSID* pclsid, IUnknown* pUnkOuter,
-    REFIID riid, void** ppv);
-
-using PfnSHCoCreateInstanceWorker = HRESULT(WINAPI*)(
-    PCWSTR pszCLSID, const CLSID* pclsid, IUnknown* pUnkOuter,
-    REFIID riid, void** ppv);
-
-using PfnDllGetClassObject = HRESULT(WINAPI*)(
-    REFCLSID rclsid, REFIID riid, LPVOID* ppv);
+struct ScopedBoolGuard {
+    bool& flag;
+    bool prev;
+    explicit ScopedBoolGuard(bool& f) : flag(f), prev(f) { flag = true; }
+    ~ScopedBoolGuard() { flag = prev; }
+};
 
 using PfnBrowseObject = HRESULT(STDMETHODCALLTYPE*)(
     IShellBrowser* pThis, PCUIDLIST_RELATIVE pidl, UINT wFlags);
 
-PfnSHParseDisplayName g_origSHParseDisplayName = nullptr;
-PfnSHParseDisplayName g_origWS_SHParseDisplayName = nullptr;
-PfnSHCreateItemFromParsingName g_origSHCreateItemFromParsingName = nullptr;
-PfnSHCreateItemFromParsingName g_origWS_SHCreateItemFromParsingName = nullptr;
-PfnCoCreateInstance g_origCoCreateInstance = nullptr;
-PfnSHCoCreateInstance g_origSHCoCreateInstance = nullptr;
-PfnSHCoCreateInstanceWorker g_origWS_SHCoCreateInstanceWorker = nullptr;
-PfnDllGetClassObject g_origSearchFolderDllGetClassObject = nullptr;
 PfnBrowseObject g_origBrowseObject = nullptr;
-std::atomic<bool> g_browseHooked{false};
-std::atomic<bool> g_stopWatcher{false};
+
+// {04731B67-D933-450A-90E6-4ACD2E9408FE} CLSID_SearchFolder
+constexpr CLSID kClsidSearchFolder = {
+    0x04731b67, 0xd933, 0x450a, { 0x90, 0xe6, 0x4a, 0xcd, 0x2e, 0x94, 0x08, 0xfe }
+};
+// {B2952B16-0E07-4E5A-B993-58C52CB94CAE} CLSID_DBFolder (Windows 10 Search Results)
+constexpr CLSID kClsidDBFolder = {
+    0xb2952b16, 0x0e07, 0x4e5a, { 0xb9, 0x93, 0x58, 0xc5, 0x2c, 0xb9, 0x4c, 0xae }
+};
 
 bool IsEverythingRunning() {
     return FindWindowW(L"EVERYTHING_TASKBAR_NOTIFICATION", nullptr) != nullptr;
+}
+
+bool IsReadableMemory(const void* ptr) {
+    if (!ptr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(ptr, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    const DWORD prot = mbi.Protect & 0xFF;
+    return prot != PAGE_NOACCESS && (mbi.Protect & PAGE_GUARD) == 0;
 }
 
 int HexVal(wchar_t c) {
@@ -87,7 +80,6 @@ std::wstring UrlDecodeUtf8(const std::wstring& encoded) {
             bytes.push_back(' ');
             continue;
         }
-        // Fallback: encode BMP char as UTF-8
         wchar_t wc = encoded[i];
         char tmp[4]{};
         int n = WideCharToMultiByte(CP_UTF8, 0, &wc, 1, tmp, sizeof(tmp), nullptr, nullptr);
@@ -107,6 +99,16 @@ std::wstring Trim(const std::wstring& s) {
     if (start == std::wstring::npos) return {};
     size_t end = s.find_last_not_of(L" \t\r\n");
     return s.substr(start, end - start + 1);
+}
+
+bool LooksLikeFileSystemPath(const std::wstring& path) {
+    if (path.size() >= 2 && std::iswalpha(path[0]) && path[1] == L':') {
+        return true;
+    }
+    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') {
+        return true;
+    }
+    return false;
 }
 
 // Parse Windows Explorer search-ms: URI into (scopeDir, keyword)
@@ -132,19 +134,14 @@ bool ParseSearchMsUri(const std::wstring& uri, std::wstring& outScope, std::wstr
         std::wstring val = UrlDecodeUtf8(part.substr(eq + 1));
 
         if (_wcsicmp(key.c_str(), L"crumb") == 0) {
-            // Check location:
             if (_wcsnicmp(val.c_str(), L"location:", 9) == 0) {
                 std::wstring loc = Trim(val.substr(9));
-                // Only use filesystem paths (e.g. C:\... or \\server\...)
-                if ((loc.size() >= 2 && loc[1] == L':') ||
-                    (loc.size() >= 2 && loc[0] == L'\\' && loc[1] == L'\\')) {
+                if (LooksLikeFileSystemPath(loc)) {
                     outScope = loc;
                 }
             } else {
-                // Typical crumb: "System.Generic.String:foo" or "foo" or "~<foo"
                 size_t colon = val.find(L':');
                 std::wstring kw = (colon != std::wstring::npos) ? val.substr(colon + 1) : val;
-                // Strip leading AQS operator characters like ~< or =
                 while (!kw.empty() && (kw[0] == L'~' || kw[0] == L'<' || kw[0] == L'=')) {
                     kw.erase(kw.begin());
                 }
@@ -164,350 +161,6 @@ bool ParseSearchMsUri(const std::wstring& uri, std::wstring& outScope, std::wstr
     return !outKeyword.empty();
 }
 
-// Extract leaf text terms recursively from a Windows Structured Query ICondition tree
-void ExtractConditionTerms(ICondition* cond, std::vector<std::wstring>& outTerms) {
-    if (!cond) return;
-    CONDITION_TYPE type{};
-    if (FAILED(cond->GetConditionType(&type))) return;
-
-    if (type == CT_AND_CONDITION || type == CT_OR_CONDITION) {
-        IEnumUnknown* subEnum = nullptr;
-        if (SUCCEEDED(cond->GetSubConditions(IID_PPV_ARGS(&subEnum))) && subEnum) {
-            IUnknown* unk = nullptr;
-            while (subEnum->Next(1, &unk, nullptr) == S_OK) {
-                ICondition* subCond = nullptr;
-                if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&subCond))) && subCond) {
-                    ExtractConditionTerms(subCond, outTerms);
-                    subCond->Release();
-                }
-                unk->Release();
-            }
-            subEnum->Release();
-        }
-    } else if (type == CT_NOT_CONDITION) {
-        ICondition* subCond = nullptr;
-        if (SUCCEEDED(cond->GetSubConditions(IID_PPV_ARGS(&subCond))) && subCond) {
-            ExtractConditionTerms(subCond, outTerms);
-            subCond->Release();
-        }
-    } else if (type == CT_LEAF_CONDITION) {
-        PROPVARIANT pv{};
-        PropVariantInit(&pv);
-        PWSTR propName = nullptr;
-        CONDITION_OPERATION op{};
-        if (SUCCEEDED(cond->GetComparisonInfo(&propName, &op, &pv))) {
-            if (pv.vt == VT_LPWSTR && pv.pwszVal && pv.pwszVal[0] != L'\0') {
-                std::wstring term = Trim(pv.pwszVal);
-                if (!term.empty()) {
-                    outTerms.push_back(term);
-                }
-            }
-            if (propName) CoTaskMemFree(propName);
-            PropVariantClear(&pv);
-        }
-    }
-}
-
-// Proxy wrapper for CLSID_SearchFolderItemFactory so we can capture Scope & Condition cleanly
-class CProxySearchFolderItemFactory final : public ISearchFolderItemFactory {
-public:
-    explicit CProxySearchFolderItemFactory(ISearchFolderItemFactory* inner)
-        : m_inner(inner) {
-        if (m_inner) m_inner->AddRef();
-    }
-
-    ~CProxySearchFolderItemFactory() {
-        if (m_inner) m_inner->Release();
-    }
-
-    // IUnknown
-    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ISearchFolderItemFactory)) {
-            *ppv = static_cast<ISearchFolderItemFactory*>(this);
-            AddRef();
-            return S_OK;
-        }
-        return m_inner ? m_inner->QueryInterface(riid, ppv) : E_NOINTERFACE;
-    }
-
-    IFACEMETHODIMP_(ULONG) AddRef() override {
-        return static_cast<ULONG>(InterlockedIncrement(&m_ref));
-    }
-
-    IFACEMETHODIMP_(ULONG) Release() override {
-        ULONG r = static_cast<ULONG>(InterlockedDecrement(&m_ref));
-        if (r == 0) delete this;
-        return r;
-    }
-
-    // ISearchFolderItemFactory forwarding + capture
-    IFACEMETHODIMP SetDisplayName(LPCWSTR pszDisplayName) override {
-        if (pszDisplayName) {
-            m_displayName = pszDisplayName;
-        }
-        return m_inner->SetDisplayName(pszDisplayName);
-    }
-
-    IFACEMETHODIMP SetFolderTypeID(FOLDERTYPEID ftid) override {
-        return m_inner->SetFolderTypeID(ftid);
-    }
-
-    IFACEMETHODIMP SetFolderLogicalViewMode(FOLDERLOGICALVIEWMODE flvm) override {
-        return m_inner->SetFolderLogicalViewMode(flvm);
-    }
-
-    IFACEMETHODIMP SetIconSize(int iIconSize) override {
-        return m_inner->SetIconSize(iIconSize);
-    }
-
-    IFACEMETHODIMP SetVisibleColumns(UINT cVisibleColumns, const PROPERTYKEY* rgKey) override {
-        return m_inner->SetVisibleColumns(cVisibleColumns, rgKey);
-    }
-
-    IFACEMETHODIMP SetSortColumns(UINT cSortColumns, SORTCOLUMN* rgSortColumns) override {
-        return m_inner->SetSortColumns(cSortColumns, rgSortColumns);
-    }
-
-    IFACEMETHODIMP SetGroupColumn(REFPROPERTYKEY keyGroup) override {
-        return m_inner->SetGroupColumn(keyGroup);
-    }
-
-    IFACEMETHODIMP SetStacks(UINT cStackKeys, PROPERTYKEY* rgStackKeys) override {
-        return m_inner->SetStacks(cStackKeys, rgStackKeys);
-    }
-
-    IFACEMETHODIMP SetScope(IShellItemArray* psiScope) override {
-        m_scopeDir.clear();
-        if (psiScope) {
-            DWORD count = 0;
-            if (SUCCEEDED(psiScope->GetCount(&count)) && count > 0) {
-                IShellItem* item = nullptr;
-                if (SUCCEEDED(psiScope->GetItemAt(0, &item)) && item) {
-                    PWSTR path = nullptr;
-                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                        m_scopeDir = path;
-                        CoTaskMemFree(path);
-                    }
-                    item->Release();
-                }
-            }
-        }
-        Log(L"SearchFactory::SetScope scope='%s'", m_scopeDir.c_str());
-        return m_inner->SetScope(psiScope);
-    }
-
-    IFACEMETHODIMP SetCondition(ICondition* pCondition) override {
-        m_keyword.clear();
-        std::vector<std::wstring> terms;
-        ExtractConditionTerms(pCondition, terms);
-        // Deduplicate simple repeated terms
-        for (const auto& t : terms) {
-            if (m_keyword.find(t) == std::wstring::npos) {
-                if (!m_keyword.empty()) m_keyword.push_back(L' ');
-                m_keyword += t;
-            }
-        }
-        Log(L"SearchFactory::SetCondition keyword='%s'", m_keyword.c_str());
-        return m_inner->SetCondition(pCondition);
-    }
-
-    IFACEMETHODIMP GetShellItem(REFIID riid, void** ppv) override {
-        if (!m_keyword.empty() && IsEverythingRunning() && !g_inHook) {
-            g_inHook = true;
-            PIDLIST_ABSOLUTE pidl = CreateEverythingSearchAbsolutePidl(m_scopeDir, m_keyword);
-            g_inHook = false;
-            if (pidl) {
-                Log(L"SearchFactory::GetShellItem -> redirected to Everything! scope='%s', kw='%s'",
-                    m_scopeDir.c_str(), m_keyword.c_str());
-                HRESULT hr = SHCreateItemFromIDList(pidl, riid, ppv);
-                ILFree(pidl);
-                if (SUCCEEDED(hr)) return hr;
-            }
-        }
-        return m_inner->GetShellItem(riid, ppv);
-    }
-
-    IFACEMETHODIMP GetIDList(PIDLIST_ABSOLUTE* ppidl) override {
-        if (!m_keyword.empty() && IsEverythingRunning() && !g_inHook) {
-            g_inHook = true;
-            PIDLIST_ABSOLUTE pidl = CreateEverythingSearchAbsolutePidl(m_scopeDir, m_keyword);
-            g_inHook = false;
-            if (pidl) {
-                Log(L"SearchFactory::GetIDList -> redirected to Everything! scope='%s', kw='%s'",
-                    m_scopeDir.c_str(), m_keyword.c_str());
-                *ppidl = pidl;
-                return S_OK;
-            }
-        }
-        return m_inner->GetIDList(ppidl);
-    }
-
-private:
-    LONG m_ref = 1;
-    ISearchFolderItemFactory* m_inner = nullptr;
-    std::wstring m_displayName;
-    std::wstring m_scopeDir;
-    std::wstring m_keyword;
-};
-
-HRESULT WINAPI HookedSHParseDisplayNameImpl(
-    PfnSHParseDisplayName origFn, const wchar_t* tag,
-    PCWSTR pszName, IBindCtx* pbc, PIDLIST_ABSOLUTE* ppidl,
-    SFGAOF sfgaoIn, SFGAOF* psfgaoOut) {
-    if (!g_inHook && pszName && _wcsnicmp(pszName, L"search-ms:", 10) == 0) {
-        Log(L"%s saw: %s", tag, pszName);
-        std::wstring scope, keyword;
-        if (ParseSearchMsUri(pszName, scope, keyword) && IsEverythingRunning()) {
-            g_inHook = true;
-            PIDLIST_ABSOLUTE evPidl = CreateEverythingSearchAbsolutePidl(scope, keyword);
-            g_inHook = false;
-            if (evPidl) {
-                Log(L"%s -> redirected! scope='%s', kw='%s'",
-                    tag, scope.c_str(), keyword.c_str());
-                *ppidl = evPidl;
-                if (psfgaoOut) *psfgaoOut = sfgaoIn & (SFGAO_FOLDER | SFGAO_HASSUBFOLDER);
-                return S_OK;
-            }
-        }
-    }
-    return origFn(pszName, pbc, ppidl, sfgaoIn, psfgaoOut);
-}
-
-HRESULT WINAPI HookedSHParseDisplayName(
-    PCWSTR pszName, IBindCtx* pbc, PIDLIST_ABSOLUTE* ppidl,
-    SFGAOF sfgaoIn, SFGAOF* psfgaoOut) {
-    return HookedSHParseDisplayNameImpl(
-        g_origSHParseDisplayName, L"shell32!SHParseDisplayName",
-        pszName, pbc, ppidl, sfgaoIn, psfgaoOut);
-}
-
-HRESULT WINAPI HookedWS_SHParseDisplayName(
-    PCWSTR pszName, IBindCtx* pbc, PIDLIST_ABSOLUTE* ppidl,
-    SFGAOF sfgaoIn, SFGAOF* psfgaoOut) {
-    return HookedSHParseDisplayNameImpl(
-        g_origWS_SHParseDisplayName, L"windows.storage!SHParseDisplayName",
-        pszName, pbc, ppidl, sfgaoIn, psfgaoOut);
-}
-
-HRESULT WINAPI HookedSHCreateItemFromParsingNameImpl(
-    PfnSHCreateItemFromParsingName origFn, const wchar_t* tag,
-    PCWSTR pszPath, IBindCtx* pbc, REFIID riid, void** ppv) {
-    if (!g_inHook && pszPath && _wcsnicmp(pszPath, L"search-ms:", 10) == 0) {
-        Log(L"%s saw: %s", tag, pszPath);
-        std::wstring scope, keyword;
-        if (ParseSearchMsUri(pszPath, scope, keyword) && IsEverythingRunning()) {
-            g_inHook = true;
-            PIDLIST_ABSOLUTE evPidl = CreateEverythingSearchAbsolutePidl(scope, keyword);
-            g_inHook = false;
-            if (evPidl) {
-                Log(L"%s -> redirected! scope='%s', kw='%s'",
-                    tag, scope.c_str(), keyword.c_str());
-                HRESULT hr = SHCreateItemFromIDList(evPidl, riid, ppv);
-                ILFree(evPidl);
-                if (SUCCEEDED(hr)) return hr;
-            }
-        }
-    }
-    return origFn(pszPath, pbc, riid, ppv);
-}
-
-HRESULT WINAPI HookedSHCreateItemFromParsingName(
-    PCWSTR pszPath, IBindCtx* pbc, REFIID riid, void** ppv) {
-    return HookedSHCreateItemFromParsingNameImpl(
-        g_origSHCreateItemFromParsingName, L"shell32!SHCreateItemFromParsingName",
-        pszPath, pbc, riid, ppv);
-}
-
-HRESULT WINAPI HookedWS_SHCreateItemFromParsingName(
-    PCWSTR pszPath, IBindCtx* pbc, REFIID riid, void** ppv) {
-    return HookedSHCreateItemFromParsingNameImpl(
-        g_origWS_SHCreateItemFromParsingName, L"windows.storage!SHCreateItemFromParsingName",
-        pszPath, pbc, riid, ppv);
-}
-
-void MaybeWrapSearchFactory(const wchar_t* tag, REFIID riid, void** ppv) {
-    if (!ppv || !*ppv) return;
-    wchar_t iidStr[64]{};
-    StringFromGUID2(riid, iidStr, _countof(iidStr));
-    Log(L"%s intercepted CLSID_SearchFolderItemFactory, riid=%s", tag, iidStr);
-
-    auto* unk = static_cast<IUnknown*>(*ppv);
-    ISearchFolderItemFactory* rawFactory = nullptr;
-    if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&rawFactory))) && rawFactory) {
-        auto* proxy = new (std::nothrow) CProxySearchFolderItemFactory(rawFactory);
-        rawFactory->Release();
-        if (proxy) {
-            void* wrapped = nullptr;
-            if (SUCCEEDED(proxy->QueryInterface(riid, &wrapped)) && wrapped) {
-                unk->Release();
-                *ppv = wrapped;
-                Log(L"%s wrapped CLSID_SearchFolderItemFactory OK", tag);
-            }
-            proxy->Release();
-        }
-    }
-}
-
-HRESULT WINAPI HookedCoCreateInstance(
-    REFCLSID rclsid, LPUNKNOWN pUnkOuter, DWORD dwClsContext,
-    REFIID riid, LPVOID* ppv) {
-    HRESULT hr = g_origCoCreateInstance(rclsid, pUnkOuter, dwClsContext, riid, ppv);
-    if (SUCCEEDED(hr) && ppv && *ppv &&
-        !g_inHook &&
-        IsEqualCLSID(rclsid, CLSID_SearchFolderItemFactory)) {
-        MaybeWrapSearchFactory(L"combase!CoCreateInstance", riid, ppv);
-    }
-    return hr;
-}
-
-HRESULT WINAPI HookedSHCoCreateInstance(
-    PCWSTR pszCLSID, const CLSID* pclsid, IUnknown* pUnkOuter,
-    REFIID riid, void** ppv) {
-    HRESULT hr = g_origSHCoCreateInstance(pszCLSID, pclsid, pUnkOuter, riid, ppv);
-    if (SUCCEEDED(hr) && ppv && *ppv && !g_inHook) {
-        bool isFactory = (pclsid && IsEqualCLSID(*pclsid, CLSID_SearchFolderItemFactory));
-        if (!isFactory && pszCLSID) {
-            CLSID parsed{};
-            if (SUCCEEDED(CLSIDFromString(pszCLSID, &parsed))) {
-                isFactory = IsEqualCLSID(parsed, CLSID_SearchFolderItemFactory);
-            }
-        }
-        if (isFactory) {
-            MaybeWrapSearchFactory(L"shell32!SHCoCreateInstance", riid, ppv);
-        }
-    }
-    return hr;
-}
-
-HRESULT WINAPI HookedWS_SHCoCreateInstanceWorker(
-    PCWSTR pszCLSID, const CLSID* pclsid, IUnknown* pUnkOuter,
-    REFIID riid, void** ppv) {
-    HRESULT hr = g_origWS_SHCoCreateInstanceWorker(pszCLSID, pclsid, pUnkOuter, riid, ppv);
-    if (SUCCEEDED(hr) && ppv && *ppv && !g_inHook) {
-        bool isFactory = (pclsid && IsEqualCLSID(*pclsid, CLSID_SearchFolderItemFactory));
-        if (!isFactory && pszCLSID) {
-            CLSID parsed{};
-            if (SUCCEEDED(CLSIDFromString(pszCLSID, &parsed))) {
-                isFactory = IsEqualCLSID(parsed, CLSID_SearchFolderItemFactory);
-            }
-        }
-        if (isFactory) {
-            MaybeWrapSearchFactory(L"windows.storage!SHCoCreateInstanceWorker", riid, ppv);
-        }
-    }
-    return hr;
-}
-
-HRESULT WINAPI HookedSearchFolderDllGetClassObject(
-    REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
-    wchar_t clsidStr[64]{}, iidStr[64]{};
-    StringFromGUID2(rclsid, clsidStr, _countof(clsidStr));
-    StringFromGUID2(riid, iidStr, _countof(iidStr));
-    Log(L"SearchFolder!DllGetClassObject clsid=%s riid=%s", clsidStr, iidStr);
-    return g_origSearchFolderDllGetClassObject(rclsid, riid, ppv);
-}
-
 std::wstring GetPidlName(PCIDLIST_ABSOLUTE pidl, SIGDN sigdn) {
     if (!pidl) return {};
     PWSTR str = nullptr;
@@ -519,18 +172,10 @@ std::wstring GetPidlName(PCIDLIST_ABSOLUTE pidl, SIGDN sigdn) {
     return {};
 }
 
-// {04731B67-D933-450A-90E6-4ACD2E9408FE} CLSID_SearchFolder
-constexpr CLSID kClsidSearchFolder = {
-    0x04731b67, 0xd933, 0x450a, { 0x90, 0xe6, 0x4a, 0xcd, 0x2e, 0x94, 0x08, 0xfe }
-};
-// {B2952B16-0E07-4E5A-B993-58C52CB94CAE} CLSID_DBFolder (Windows 10 Search Results)
-constexpr CLSID kClsidDBFolder = {
-    0xb2952b16, 0x0e07, 0x4e5a, { 0xb9, 0x93, 0x58, 0xc5, 0x2c, 0xb9, 0x4c, 0xae }
-};
-
 bool IsSearchFolderPidl(PCIDLIST_ABSOLUTE pidl, const std::wstring& url,
                         const std::wstring& parsing, const std::wstring& display) {
     if (!pidl) return false;
+
     IPersist* persist = nullptr;
     if (SUCCEEDED(SHBindToObject(nullptr, pidl, nullptr, IID_PPV_ARGS(&persist))) && persist) {
         CLSID clsid{};
@@ -540,8 +185,12 @@ bool IsSearchFolderPidl(PCIDLIST_ABSOLUTE pidl, const std::wstring& url,
             if (IsEqualCLSID(clsid, kClsidSearchFolder) || IsEqualCLSID(clsid, kClsidDBFolder)) {
                 return true;
             }
+            if (IsEqualCLSID(clsid, CLSID_EverythingSearchFolder)) {
+                return false;
+            }
         }
     }
+
     // Fallback for Windows 10 Explorer search PIDLs whose parsing name is "<Search Results in X>&<query>"
     if (url.empty() && !display.empty() && parsing.size() > display.size() + 1) {
         size_t pos = parsing.size() - display.size();
@@ -552,10 +201,14 @@ bool IsSearchFolderPidl(PCIDLIST_ABSOLUTE pidl, const std::wstring& url,
     return false;
 }
 
+// Extract the current folder's filesystem path as search scope.
+// If the user is already inside CEverythingSearchFolder, inherit its original scopeDir
+// so nested/follow-up searches stay scoped to the original folder.
 std::wstring GetCurrentBrowserFolderPath(IShellBrowser* psb) {
     if (!psb) return {};
     IShellView* psv = nullptr;
     if (FAILED(psb->QueryActiveShellView(&psv)) || !psv) return {};
+
     std::wstring result;
     IFolderView* pfv = nullptr;
     if (SUCCEEDED(psv->QueryInterface(IID_PPV_ARGS(&pfv))) && pfv) {
@@ -563,7 +216,17 @@ std::wstring GetCurrentBrowserFolderPath(IShellBrowser* psb) {
         if (SUCCEEDED(pfv->GetFolder(IID_PPV_ARGS(&ppf2))) && ppf2) {
             PIDLIST_ABSOLUTE curPidl = nullptr;
             if (SUCCEEDED(ppf2->GetCurFolder(&curPidl)) && curPidl) {
-                result = GetPidlName(curPidl, SIGDN_FILESYSPATH);
+                CLSID clsid{};
+                if (SUCCEEDED(ppf2->GetClassID(&clsid)) &&
+                    IsEqualCLSID(clsid, CLSID_EverythingSearchFolder)) {
+                    PCUITEMID_CHILD lastChild = ILFindLastID(curPidl);
+                    std::wstring q, t, scope;
+                    if (ParseQueryFolderChildPidl(lastChild, q, t, &scope)) {
+                        result = scope;
+                    }
+                } else {
+                    result = GetPidlName(curPidl, SIGDN_FILESYSPATH);
+                }
                 ILFree(curPidl);
             }
             ppf2->Release();
@@ -579,45 +242,56 @@ HRESULT STDMETHODCALLTYPE HookedBrowseObject(
     const bool isAbsolute =
         pidl != nullptr &&
         (wFlags & (SBSP_RELATIVE | SBSP_PARENT | SBSP_NAVIGATEBACK | SBSP_NAVIGATEFORWARD)) == 0;
+
     if (!g_inHook && isAbsolute) {
         auto absPidl = reinterpret_cast<PCIDLIST_ABSOLUTE>(pidl);
-        std::wstring url = GetPidlName(absPidl, SIGDN_URL);
-        std::wstring parsing = GetPidlName(absPidl, SIGDN_DESKTOPABSOLUTEPARSING);
-        std::wstring display = GetPidlName(absPidl, SIGDN_NORMALDISPLAY);
 
-        Log(L"BrowseObject wFlags=0x%X display='%s' url='%s' parsing='%s'",
-            wFlags, display.c_str(), url.c_str(), parsing.c_str());
+        // Fast-prune: never re-intercept our own Everything query folder PIDLs
+        if (IsValidPidlItem(ILFindLastID(absPidl), PidlItemType::QueryFolder)) {
+            return g_origBrowseObject(pThis, pidl, wFlags);
+        }
+
+        // Fast-prune: normal filesystem directories (X:\..., \\server\...) and our root CLSID
+        // skip SIGDN_URL / SIGDN_NORMALDISPLAY / SHBindToObject completely.
+        std::wstring parsing = GetPidlName(absPidl, SIGDN_DESKTOPABSOLUTEPARSING);
+        if (LooksLikeFileSystemPath(parsing) ||
+            parsing.find(kClsidString) != std::wstring::npos) {
+            return g_origBrowseObject(pThis, pidl, wFlags);
+        }
 
         std::wstring scope, keyword;
         bool isSearch = false;
 
-        const std::wstring* searchUri = nullptr;
-        if (_wcsnicmp(url.c_str(), L"search-ms:", 10) == 0) {
-            searchUri = &url;
-        } else if (_wcsnicmp(parsing.c_str(), L"search-ms:", 10) == 0) {
-            searchUri = &parsing;
-        }
-
-        if (searchUri) {
-            isSearch = ParseSearchMsUri(*searchUri, scope, keyword);
-        } else if (IsSearchFolderPidl(absPidl, url, parsing, display)) {
-            keyword = Trim(display);
-            if (keyword.empty()) {
-                size_t amp = parsing.rfind(L'&');
-                if (amp != std::wstring::npos && amp + 1 < parsing.size()) {
-                    keyword = Trim(parsing.substr(amp + 1));
+        if (_wcsnicmp(parsing.c_str(), L"search-ms:", 10) == 0) {
+            isSearch = ParseSearchMsUri(parsing, scope, keyword);
+        } else {
+            std::wstring url = GetPidlName(absPidl, SIGDN_URL);
+            if (_wcsnicmp(url.c_str(), L"search-ms:", 10) == 0) {
+                isSearch = ParseSearchMsUri(url, scope, keyword);
+            } else if (_wcsnicmp(url.c_str(), L"file:", 5) != 0) {
+                std::wstring display = GetPidlName(absPidl, SIGDN_NORMALDISPLAY);
+                if (IsSearchFolderPidl(absPidl, url, parsing, display)) {
+                    keyword = Trim(display);
+                    if (keyword.empty()) {
+                        size_t amp = parsing.rfind(L'&');
+                        if (amp != std::wstring::npos && amp + 1 < parsing.size()) {
+                            keyword = Trim(parsing.substr(amp + 1));
+                        }
+                    }
+                    if (!keyword.empty()) {
+                        scope = GetCurrentBrowserFolderPath(pThis);
+                        isSearch = true;
+                    }
                 }
-            }
-            if (!keyword.empty()) {
-                scope = GetCurrentBrowserFolderPath(pThis);
-                isSearch = true;
             }
         }
 
         if (isSearch && !keyword.empty() && IsEverythingRunning()) {
-            g_inHook = true;
-            PIDLIST_ABSOLUTE evPidl = CreateEverythingSearchAbsolutePidl(scope, keyword);
-            g_inHook = false;
+            PIDLIST_ABSOLUTE evPidl = nullptr;
+            {
+                ScopedBoolGuard guard(g_inHook);
+                evPidl = CreateEverythingSearchAbsolutePidl(scope, keyword);
+            }
             if (evPidl) {
                 Log(L"BrowseObject -> redirected to Everything! scope='%s', kw='%s'",
                     scope.c_str(), keyword.c_str());
@@ -628,6 +302,7 @@ HRESULT STDMETHODCALLTYPE HookedBrowseObject(
             }
         }
     }
+
     return g_origBrowseObject(pThis, pidl, wFlags);
 }
 
@@ -664,18 +339,17 @@ BOOL CALLBACK EnumBrowserWindows(HWND hwnd, LPARAM lp) {
     EnumChildWindows(hwnd, EnumBrowserChildren, lp);
     return *reinterpret_cast<IShellBrowser**>(lp) ? FALSE : TRUE;
 }
+
 bool TryHookShellBrowserVtable() {
     if (g_browseHooked.load()) return true;
 
     IShellBrowser* psb = nullptr;
     EnumWindows(EnumBrowserWindows, reinterpret_cast<LPARAM>(&psb));
-    if (!psb) return false;
+    if (!psb || !IsReadableMemory(psb)) return false;
 
-    {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(psb, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
-    }
     void** vtable = *reinterpret_cast<void***>(psb);
+    if (!IsReadableMemory(vtable) || !IsReadableMemory(&vtable[11])) return false;
+
     void* pBrowseObj = vtable[11]; // IShellBrowser::BrowseObject
     if (!pBrowseObj || g_browseHooked.exchange(true)) return g_browseHooked.load();
 
@@ -686,17 +360,20 @@ bool TryHookShellBrowserVtable() {
     if (st == MH_OK) {
         HMODULE hm = nullptr;
         wchar_t modName[MAX_PATH]{};
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCWSTR>(pBrowseObj), &hm)) {
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(pBrowseObj), &hm)) {
             GetModuleFileNameW(hm, modName, _countof(modName));
         }
         Log(L"Hooked REAL IShellBrowser::BrowseObject at %p (module %s)", pBrowseObj, modName);
         return true;
     }
+
     g_browseHooked = false;
     Log(L"Failed to hook IShellBrowser::BrowseObject (%d)", static_cast<int>(st));
     return false;
 }
+
 DWORD WINAPI ShellBrowserHookWatcher(LPVOID) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     Log(L"ShellBrowserHookWatcher started (waiting for an Explorer window to grab IShellBrowser vtable)...");
@@ -724,64 +401,18 @@ bool InstallSearchHooks() {
         return false;
     }
 
-    if (MH_CreateHookApi(L"shell32.dll", "SHParseDisplayName",
-                         reinterpret_cast<LPVOID>(&HookedSHParseDisplayName),
-                         reinterpret_cast<LPVOID*>(&g_origSHParseDisplayName)) == MH_OK) {
-        Log(L"Hooked shell32!SHParseDisplayName");
-    }
-
-    if (MH_CreateHookApi(L"windows.storage.dll", "SHParseDisplayName",
-                         reinterpret_cast<LPVOID>(&HookedWS_SHParseDisplayName),
-                         reinterpret_cast<LPVOID*>(&g_origWS_SHParseDisplayName)) == MH_OK) {
-        Log(L"Hooked windows.storage!SHParseDisplayName");
-    }
-
-    if (MH_CreateHookApi(L"shell32.dll", "SHCreateItemFromParsingName",
-                         reinterpret_cast<LPVOID>(&HookedSHCreateItemFromParsingName),
-                         reinterpret_cast<LPVOID*>(&g_origSHCreateItemFromParsingName)) == MH_OK) {
-        Log(L"Hooked shell32!SHCreateItemFromParsingName");
-    }
-
-    if (MH_CreateHookApi(L"windows.storage.dll", "SHCreateItemFromParsingName",
-                         reinterpret_cast<LPVOID>(&HookedWS_SHCreateItemFromParsingName),
-                         reinterpret_cast<LPVOID*>(&g_origWS_SHCreateItemFromParsingName)) == MH_OK) {
-        Log(L"Hooked windows.storage!SHCreateItemFromParsingName");
-    }
-
-    if (MH_CreateHookApi(L"combase.dll", "CoCreateInstance",
-                         reinterpret_cast<LPVOID>(&HookedCoCreateInstance),
-                         reinterpret_cast<LPVOID*>(&g_origCoCreateInstance)) == MH_OK) {
-        Log(L"Hooked combase!CoCreateInstance");
-    }
-
-    if (MH_CreateHookApi(L"shell32.dll", "SHCoCreateInstance",
-                         reinterpret_cast<LPVOID>(&HookedSHCoCreateInstance),
-                         reinterpret_cast<LPVOID*>(&g_origSHCoCreateInstance)) == MH_OK) {
-        Log(L"Hooked shell32!SHCoCreateInstance");
-    }
-
-    if (MH_CreateHookApi(L"windows.storage.dll", "SHCoCreateInstanceWorker",
-                         reinterpret_cast<LPVOID>(&HookedWS_SHCoCreateInstanceWorker),
-                         reinterpret_cast<LPVOID*>(&g_origWS_SHCoCreateInstanceWorker)) == MH_OK) {
-        Log(L"Hooked windows.storage!SHCoCreateInstanceWorker");
-    }
-
-    if (LoadLibraryW(L"SearchFolder.dll")) {
-        if (MH_CreateHookApi(L"SearchFolder.dll", "DllGetClassObject",
-                             reinterpret_cast<LPVOID>(&HookedSearchFolderDllGetClassObject),
-                             reinterpret_cast<LPVOID*>(&g_origSearchFolderDllGetClassObject)) == MH_OK) {
-            Log(L"Hooked SearchFolder!DllGetClassObject");
-        }
-    }
-
-    MH_EnableHook(MH_ALL_HOOKS);
-
     g_stopWatcher = false;
     HANDLE hWatcher = CreateThread(nullptr, 0, ShellBrowserHookWatcher, nullptr, 0, nullptr);
-    if (hWatcher) CloseHandle(hWatcher);
+    if (hWatcher) {
+        CloseHandle(hWatcher);
+    }
 
-    Log(L"InstallSearchHooks complete.");
+    Log(L"InstallSearchHooks complete (BrowseObject-only mode).");
     return true;
+}
+
+bool AreSearchHooksInstalled() {
+    return g_hooksInstalled.load();
 }
 
 void UninstallSearchHooks() {

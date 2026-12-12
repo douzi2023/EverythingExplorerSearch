@@ -6,6 +6,9 @@ namespace ees {
 // Safe to call multiple times (idempotent).
 bool InstallSearchHooks();
 
+// Returns true if search hooks are currently active in this process.
+bool AreSearchHooksInstalled();
+
 // Remove all installed hooks cleanly.
 void UninstallSearchHooks();
 

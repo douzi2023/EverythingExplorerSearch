@@ -97,7 +97,7 @@ DWORD WINAPI InitHookThread(LPVOID) {
 
 } // namespace ees
 
-BOOL APIENTRY DllMain(HINSTANCE hInstance, DWORD dwReason, LPVOID) {
+BOOL APIENTRY DllMain(HINSTANCE hInstance, DWORD dwReason, LPVOID lpReserved) {
     if (dwReason == DLL_PROCESS_ATTACH) {
         ees::g_hInstance = hInstance;
         DisableThreadLibraryCalls(hInstance);
@@ -107,7 +107,11 @@ BOOL APIENTRY DllMain(HINSTANCE hInstance, DWORD dwReason, LPVOID) {
             if (hThread) CloseHandle(hThread);
         }
     } else if (dwReason == DLL_PROCESS_DETACH) {
-        ees::UninstallSearchHooks();
+        // Only unhook if explicitly unloaded via FreeLibrary (lpReserved == nullptr).
+        // During process termination (lpReserved != nullptr), calling MinHook inside loader lock can deadlock.
+        if (lpReserved == nullptr) {
+            ees::UninstallSearchHooks();
+        }
     }
     return TRUE;
 }
@@ -126,6 +130,9 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
 }
 
 STDAPI DllCanUnloadNow() {
+    if (ees::AreSearchHooksInstalled()) {
+        return S_FALSE;
+    }
     return (ees::g_comRefCount == 0) ? S_OK : S_FALSE;
 }
 

@@ -89,7 +89,7 @@ void ParseReplyList2(const BYTE* data, DWORD cbData, SearchQueryResponse& out) {
             off += sizeof(DWORD);
 
             const size_t byteLen = static_cast<size_t>(charLen) * sizeof(wchar_t);
-            if (off + byteLen > cbData) {
+            if (off + byteLen + sizeof(wchar_t) > cbData) {
                 continue;
             }
 

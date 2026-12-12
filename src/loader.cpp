@@ -3,6 +3,7 @@
 #include "pidl_util.h"
 
 #include <windows.h>
+#include <shlguid.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <tlhelp32.h>
@@ -33,7 +34,31 @@ std::vector<DWORD> FindExplorerPids() {
     return pids;
 }
 
+bool IsModuleLoadedInProcess(DWORD pid, const wchar_t* moduleFileName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    bool found = false;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            if (_wcsicmp(me.szModule, moduleFileName) == 0) {
+                found = true;
+                break;
+            }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
 bool InjectDll(DWORD pid, const std::wstring& dllPath) {
+    if (IsModuleLoadedInProcess(pid, L"EverythingExplorerSearch.dll")) {
+        wprintf(L"[SKIP] explorer.exe (PID=%lu) already has EverythingExplorerSearch.dll loaded.\n", pid);
+        return true;
+    }
+
     HANDLE hProc = OpenProcess(
         PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
         PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
@@ -119,11 +144,60 @@ int wmain(int argc, wchar_t* argv[]) {
             hr = SHBindToObject(nullptr, rootPidl, nullptr, IID_PPV_ARGS(&rootFolder));
             wprintf(L"2. SHBindToObject(root) -> hr=0x%08lX\n", static_cast<unsigned long>(hr));
             if (SUCCEEDED(hr) && rootFolder) {
-                PITEMID_CHILD child = ees::CreateQueryFolderChildPidl(L"notepad.exe", L"Everything: notepad.exe");
+                PITEMID_CHILD child = ees::CreateQueryFolderChildPidl(
+                    L"\"C:\\Windows\\System32\\\" notepad.exe",
+                    L"Everything: notepad.exe",
+                    L"C:\\Windows\\System32");
+                std::wstring parsedQ, parsedT, parsedScope;
+                bool parsedOk = ees::ParseQueryFolderChildPidl(child, parsedQ, parsedT, &parsedScope);
+                wprintf(L"2b. ParseQueryFolderChildPidl -> ok=%d scope='%s'\n",
+                        parsedOk ? 1 : 0, parsedScope.c_str());
+
                 IShellFolder* subFolder = nullptr;
                 hr = rootFolder->BindToObject(child, nullptr, IID_PPV_ARGS(&subFolder));
                 wprintf(L"3. BindToObject(QueryFolder) -> hr=0x%08lX\n", static_cast<unsigned long>(hr));
-                if (subFolder) subFolder->Release();
+                if (SUCCEEDED(hr) && subFolder) {
+                    // Test multi-selection across different directories (IDataObject + IContextMenu)
+                    ees::SearchResultItem item1{};
+                    item1.fullPath = L"C:\\Windows\\notepad.exe";
+                    item1.fileName = L"notepad.exe";
+                    item1.folderPath = L"C:\\Windows";
+                    ees::SearchResultItem item2{};
+                    item2.fullPath = L"C:\\Windows\\System32\\calc.exe";
+                    item2.fileName = L"calc.exe";
+                    item2.folderPath = L"C:\\Windows\\System32";
+                    PITEMID_CHILD r1 = ees::CreateResultItemChildPidl(item1);
+                    PITEMID_CHILD r2 = ees::CreateResultItemChildPidl(item2);
+                    PCUITEMID_CHILD multiArr[2] = { r1, r2 };
+
+                    IDataObject* dataObj = nullptr;
+                    HRESULT hrData = subFolder->GetUIObjectOf(
+                        nullptr, 2, multiArr, IID_IDataObject, nullptr, reinterpret_cast<void**>(&dataObj));
+                    wprintf(L"3b. Multi-folder GetUIObjectOf(IDataObject) -> hr=0x%08lX\n",
+                            static_cast<unsigned long>(hrData));
+                    if (dataObj) dataObj->Release();
+
+                    IContextMenu* ctxMenu = nullptr;
+                    HRESULT hrMenu = subFolder->GetUIObjectOf(
+                        nullptr, 2, multiArr, IID_IContextMenu, nullptr, reinterpret_cast<void**>(&ctxMenu));
+                    wprintf(L"3c. Multi-folder GetUIObjectOf(IContextMenu) -> hr=0x%08lX\n",
+                            static_cast<unsigned long>(hrMenu));
+                    if (ctxMenu) ctxMenu->Release();
+
+                    IExplorerPaneVisibility* paneVis = nullptr;
+                    HRESULT hrPane = subFolder->CreateViewObject(nullptr, IID_PPV_ARGS(&paneVis));
+                    EXPLORERPANESTATE eps = EPS_DONTCARE;
+                    if (SUCCEEDED(hrPane) && paneVis) {
+                        paneVis->GetPaneState(EP_Ribbon, &eps);
+                        paneVis->Release();
+                    }
+                    wprintf(L"3d. CreateViewObject(IExplorerPaneVisibility) -> hr=0x%08lX, EP_Ribbon=0x%08lX\n",
+                            static_cast<unsigned long>(hrPane), static_cast<unsigned long>(eps));
+
+                    if (r1) ILFree(r1);
+                    if (r2) ILFree(r2);
+                    subFolder->Release();
+                }
 
                 IQueryAssociations* qa = nullptr;
                 PCUITEMID_CHILD childArr[1] = { child };
