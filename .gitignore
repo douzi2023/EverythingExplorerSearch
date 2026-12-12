@@ -1,0 +1,17 @@
+# Build outputs
+build/
+out/
+x64/
+Debug/
+Release/
+
+# Visual Studio / IDE
+.vs/
+*.user
+*.suo
+*.sln.docstates
+CMakeUserPresets.json
+
+# Logs & temporary files
+*.log
+*.tmp
