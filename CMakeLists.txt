@@ -19,6 +19,7 @@ add_library(EverythingExplorerSearch SHARED
     src/dllmain.cpp
     src/everything_ipc.cpp
     src/shell_folder.cpp
+    src/search_history.cpp
     src/search_hook.cpp
     src/exports.def
 )
@@ -36,12 +37,19 @@ target_link_libraries(EverythingExplorerSearch PRIVATE
     shlwapi
     propsys
     uuid
+    bcrypt
+    comctl32
 )
+if(MSVC)
+    target_compile_options(EverythingExplorerSearch PRIVATE /W4 /GS /guard:cf)
+    target_link_options(EverythingExplorerSearch PRIVATE /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF)
+endif()
 
 # Helper CLI: test Everything IPC, open virtual folder directly, or inject DLL into explorer.exe
 add_executable(EverythingSearchLoader
     src/loader.cpp
     src/everything_ipc.cpp
+    src/search_history.cpp
 )
 
 target_include_directories(EverythingSearchLoader PRIVATE src)
@@ -49,4 +57,9 @@ target_link_libraries(EverythingSearchLoader PRIVATE
     shell32
     ole32
     user32
+    bcrypt
 )
+if(MSVC)
+    target_compile_options(EverythingSearchLoader PRIVATE /W4 /GS /guard:cf)
+    target_link_options(EverythingSearchLoader PRIVATE /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF)
+endif()

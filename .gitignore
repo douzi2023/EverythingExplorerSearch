@@ -1,4 +1,11 @@
 build/
+release/
 *.old*
 *.user
+*.zip
 .vs/
+backup.md
+FIX_LOG.md
+HANDOFF_REPORT.md
+SECURITY_AND_BUG_AUDIT.md
+log.md

@@ -6,6 +6,14 @@
 
 namespace ees {
 
+// Internal COM interface allowing in-place live search updates on an active
+// CEverythingSearchFolder view without rebuilding the IShellView or stealing focus.
+struct __declspec(uuid("7A3D9E41-5C12-4F8B-9A2E-1B6D8E3F4C50")) IEverythingLiveSearch : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE UpdateKeyword(LPCWSTR pszKeyword) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCurrentKeyword(BSTR* pbstrKeyword) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetScopeDir(BSTR* pbstrScopeDir) = 0;
+};
+
 // Create an instance of the root EverythingSearchFolder (for COM class factory).
 HRESULT CreateEverythingSearchFolderInstance(REFIID riid, void** ppv);
 

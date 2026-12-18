@@ -1,6 +1,7 @@
 ﻿#include "everything_ipc.h"
 #include "common_guids.h"
 #include "pidl_util.h"
+#include "search_history.h"
 
 #include <windows.h>
 #include <shlguid.h>
@@ -10,6 +11,7 @@
 #include <shellapi.h>
 #include <clocale>
 #include <cstdio>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -53,7 +55,50 @@ bool IsModuleLoadedInProcess(DWORD pid, const wchar_t* moduleFileName) {
     return found;
 }
 
+enum class ExplorerTrust {
+    Trusted,
+    Untrusted,
+    AccessDenied,
+};
+
+ExplorerTrust CheckExplorerProcessTrust(DWORD pid) {
+    DWORD session = 0, mySession = 0;
+    if (!ProcessIdToSessionId(pid, &session) || !ProcessIdToSessionId(GetCurrentProcessId(), &mySession) ||
+        session != mySession) {
+        return ExplorerTrust::Untrusted;
+    }
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        return (GetLastError() == ERROR_ACCESS_DENIED) ? ExplorerTrust::AccessDenied : ExplorerTrust::Untrusted;
+    }
+    ExplorerTrust trust = ExplorerTrust::Untrusted;
+    wchar_t path[MAX_PATH * 2]{};
+    DWORD len = _countof(path);
+    BOOL isWow64 = TRUE;
+    if (QueryFullProcessImageNameW(h, 0, path, &len) && IsWow64Process(h, &isWow64) && !isWow64) {
+        wchar_t winDir[MAX_PATH]{};
+        UINT winLen = GetWindowsDirectoryW(winDir, _countof(winDir));
+        if (winLen > 0 && winLen < _countof(winDir)) {
+            std::wstring expected = std::wstring(winDir, winLen) + L"\\explorer.exe";
+            if (_wcsicmp(path, expected.c_str()) == 0) {
+                trust = ExplorerTrust::Trusted;
+            }
+        }
+    }
+    CloseHandle(h);
+    return trust;
+}
+
 bool InjectDll(DWORD pid, const std::wstring& dllPath) {
+    ExplorerTrust trust = CheckExplorerProcessTrust(pid);
+    if (trust == ExplorerTrust::AccessDenied) {
+        wprintf(L"[SKIP] PID=%lu access denied (elevated/protected explorer.exe); run loader elevated if needed.\n", pid);
+        return true; // handled for this session; do not spam retries
+    }
+    if (trust != ExplorerTrust::Trusted) {
+        wprintf(L"[SKIP] PID=%lu is not the system explorer.exe of this session/architecture.\n", pid);
+        return true; // treated as handled so the watch loop does not retry it every 150ms
+    }
     if (IsModuleLoadedInProcess(pid, L"EverythingExplorerSearch.dll")) {
         wprintf(L"[SKIP] explorer.exe (PID=%lu) already has EverythingExplorerSearch.dll loaded.\n", pid);
         return true;
@@ -94,13 +139,26 @@ bool InjectDll(DWORD pid, const std::wstring& dllPath) {
         return false;
     }
 
-    WaitForSingleObject(hThread, 5000);
+    DWORD waitRc = WaitForSingleObject(hThread, 5000);
+    if (waitRc != WAIT_OBJECT_0) {
+        // EES-002: remote thread may still be reading remoteMem. Never free it (leak ~512B
+        // rather than crash explorer.exe). Report failure so the caller retries later.
+        wprintf(L"[ERROR] Remote LoadLibraryW did not finish in time (PID=%lu); leaving remote buffer intact.\n", pid);
+        CloseHandle(hThread);
+        CloseHandle(hProc);
+        return false;
+    }
     DWORD exitCode = 0;
     GetExitCodeThread(hThread, &exitCode);
 
     CloseHandle(hThread);
     VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
     CloseHandle(hProc);
+
+    if (!IsModuleLoadedInProcess(pid, L"EverythingExplorerSearch.dll")) {
+        wprintf(L"[ERROR] LoadLibraryW failed in explorer.exe (PID=%lu), exit code=0x%08lX\n", pid, exitCode);
+        return false;
+    }
 
     wprintf(L"[OK] Injected into explorer.exe (PID=%lu), remote module handle (low32)=0x%08lX\n", pid, exitCode);
     return true;
@@ -119,9 +177,18 @@ unsigned long long ProcessCreateTime(DWORD pid) {
 }
 
 std::wstring GetSiblingDllPath() {
-    wchar_t exePath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::wstring dir(exePath);
+    std::vector<wchar_t> buf(MAX_PATH, L'\0');
+    std::wstring dir;
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) return L"EverythingExplorerSearch.dll";
+        if (n < buf.size() - 1) {
+            dir.assign(buf.data(), n);
+            break;
+        }
+        if (buf.size() >= 32768) return L"EverythingExplorerSearch.dll";
+        buf.resize(buf.size() * 2, L'\0');
+    }
     size_t slash = dir.find_last_of(L'\\');
     if (slash != std::wstring::npos) {
         dir = dir.substr(0, slash + 1);
@@ -134,7 +201,7 @@ std::wstring GetSiblingDllPath() {
 int wmain(int argc, wchar_t* argv[]) {
     setlocale(LC_ALL, "");
     if (argc >= 2 && _wcsicmp(argv[1], L"--test-com") == 0) {
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        HRESULT hrCoInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         std::wstring rootParsing = std::wstring(L"shell:::") + ees::kClsidString;
         PIDLIST_ABSOLUTE rootPidl = nullptr;
         HRESULT hr = SHParseDisplayName(rootParsing.c_str(), nullptr, &rootPidl, 0, nullptr);
@@ -210,7 +277,7 @@ int wmain(int argc, wchar_t* argv[]) {
             }
             ILFree(rootPidl);
         }
-        CoUninitialize();
+        if (SUCCEEDED(hrCoInit)) CoUninitialize();
         return 0;
     }
 
@@ -232,16 +299,26 @@ int wmain(int argc, wchar_t* argv[]) {
         return 0;
     }
 
+    if (argc >= 2 && _wcsicmp(argv[1], L"--history") == 0) {
+        auto history = ees::GetSearchHistory(30);
+        wprintf(L"Explorer search box dropdown history (WordWheelQuery, showing %zu):\n", history.size());
+        for (size_t i = 0; i < history.size(); ++i) {
+            wprintf(L"  %2zu. %s\n", i + 1, history[i].c_str());
+        }
+        return 0;
+    }
+
     if (argc >= 2 && _wcsicmp(argv[1], L"--open-demo") == 0) {
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        HRESULT hrCoInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         std::wstring query = (argc >= 3) ? argv[2] : L"notepad.exe";
+        ees::RecordSearchHistory(query);
         std::wstring rootParsing = std::wstring(L"shell:::") + ees::kClsidString;
         PIDLIST_ABSOLUTE rootPidl = nullptr;
         HRESULT hr = SHParseDisplayName(rootParsing.c_str(), nullptr, &rootPidl, 0, nullptr);
         if (FAILED(hr) || !rootPidl) {
             wprintf(L"[ERROR] SHParseDisplayName('%s') failed: 0x%08lX (did you run register.bat?)\n",
                     rootParsing.c_str(), static_cast<unsigned long>(hr));
-            CoUninitialize();
+            if (SUCCEEDED(hrCoInit)) CoUninitialize();
             return 1;
         }
         PITEMID_CHILD childPidl = ees::CreateQueryFolderChildPidl(query, L"Everything: " + query);
@@ -260,7 +337,7 @@ int wmain(int argc, wchar_t* argv[]) {
             wprintf(L"[ERROR] ShellExecuteExW failed: %lu\n", GetLastError());
         }
         ILFree(fullPidl);
-        CoUninitialize();
+        if (SUCCEEDED(hrCoInit)) CoUninitialize();
         return 0;
     }
 
@@ -275,16 +352,52 @@ int wmain(int argc, wchar_t* argv[]) {
     // Windows 10 hosts folder windows in extra `explorer.exe /factory,{...} -Embedding`
     // processes that are spawned on demand. Injecting only into the processes that exist now
     // is not enough, so by default we keep running and inject into every new explorer.exe.
+    using ProcKey = std::pair<DWORD, unsigned long long>;
+    struct RetryState {
+        unsigned attempts = 0;
+        ULONGLONG nextTryTick = 0;
+    };
+    constexpr unsigned kMaxRetryAttempts = 10;
+
     wprintf(L"Target DLL: %s\n", dllPath.c_str());
-    std::set<std::pair<DWORD, unsigned long long>> done;
+    std::set<ProcKey> done;
+    std::map<ProcKey, RetryState> retries;
     bool loggedWait = false;
     for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        std::set<ProcKey> alive;
         for (DWORD pid : FindExplorerPids()) {
             unsigned long long created = ProcessCreateTime(pid);
-            if (!done.insert({pid, created}).second) continue;
-            if (!InjectDll(pid, dllPath)) {
-                done.erase({pid, created}); // retry next round
+            ProcKey key{pid, created};
+            alive.insert(key);
+            if (done.count(key)) continue;
+
+            auto rit = retries.find(key);
+            if (rit != retries.end()) {
+                if (rit->second.attempts >= kMaxRetryAttempts || now < rit->second.nextTryTick) {
+                    continue;
+                }
             }
+
+            if (InjectDll(pid, dllPath)) {
+                done.insert(key);
+                retries.erase(key);
+            } else {
+                auto& st = retries[key];
+                ++st.attempts;
+                ULONGLONG backoff = 1000ULL << (st.attempts > 5 ? 5 : st.attempts - 1);
+                if (backoff > 30000ULL) backoff = 30000ULL;
+                st.nextTryTick = now + backoff;
+            }
+        }
+        // EES-015: prune exited processes so done/retries never grow unbounded
+        for (auto it = done.begin(); it != done.end(); ) {
+            if (!alive.count(*it)) it = done.erase(it);
+            else ++it;
+        }
+        for (auto it = retries.begin(); it != retries.end(); ) {
+            if (!alive.count(it->first)) it = retries.erase(it);
+            else ++it;
         }
         if (once) break;
         if (!loggedWait) {

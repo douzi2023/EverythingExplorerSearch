@@ -3,6 +3,7 @@
 #include "everything_ipc.h"
 #include "log.h"
 #include "pidl_util.h"
+#include "search_hook.h"
 
 #include <propkey.h>
 #include <propvarutil.h>
@@ -11,6 +12,10 @@
 #include <shlwapi.h>
 #include <strsafe.h>
 #include <algorithm>
+#include <cstring>
+#include <cwctype>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace ees {
@@ -49,25 +54,78 @@ std::wstring FormatFileTime(const FILETIME& ft) {
     if (ft.dwHighDateTime == 0 && ft.dwLowDateTime == 0) return L"";
     if (ft.dwHighDateTime == 0xFFFFFFFF && ft.dwLowDateTime == 0xFFFFFFFF) return L"";
 
-    FILETIME localFt{};
-    SYSTEMTIME st{};
-    if (!FileTimeToLocalFileTime(&ft, &localFt) || !FileTimeToSystemTime(&localFt, &st)) {
+    // EES-016: use historical timezone/DST rules instead of current-time DST rules
+    SYSTEMTIME utcSt{};
+    SYSTEMTIME localSt{};
+    if (!FileTimeToSystemTime(&ft, &utcSt) ||
+        !SystemTimeToTzSpecificLocalTime(nullptr, &utcSt, &localSt)) {
         return L"";
     }
     wchar_t buf[64]{};
     _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"%04u/%02u/%02u %02u:%02u",
-                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+                 localSt.wYear, localSt.wMonth, localSt.wDay, localSt.wHour, localSt.wMinute);
     return buf;
 }
 
 std::wstring GetFileTypeText(const SearchResultItem& item) {
+    // EES-017: cache file-type display names by lowercase extension to avoid O(N log N) SHGetFileInfoW calls
+    static std::mutex cacheMtx;
+    static std::unordered_map<std::wstring, std::wstring> typeCache;
+
+    std::wstring cacheKey;
+    bool useCache = true;
+    if (item.isFolder) {
+        // EES-R06: do not share "<DIR>" cache key with drive roots ("C:\") or UNC share roots ("\\server\share")
+        const bool isDriveRoot =
+            item.folderPath.empty() && item.fileName.size() == 3 &&
+            item.fileName[1] == L':' && item.fileName[2] == L'\\';
+        const bool isUncRoot =
+            item.folderPath.empty() && item.fileName.size() > 2 &&
+            item.fileName[0] == L'\\' && item.fileName[1] == L'\\';
+        if (isDriveRoot || isUncRoot) {
+            useCache = false;
+        } else {
+            cacheKey = L"<DIR>";
+        }
+    } else {
+        const wchar_t* ext = PathFindExtensionW(item.fileName.c_str());
+        if (ext && *ext) {
+            cacheKey.assign(ext);
+            for (wchar_t& ch : cacheKey) {
+                ch = static_cast<wchar_t>(std::towlower(ch));
+            }
+        } else {
+            cacheKey = L"<NOEXT>";
+        }
+    }
+
+    if (useCache) {
+        std::lock_guard<std::mutex> lock(cacheMtx);
+        auto it = typeCache.find(cacheKey);
+        if (it != typeCache.end()) {
+            return it->second;
+        }
+    }
+
     SHFILEINFOW sfi{};
     DWORD attrs = item.isFolder ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    std::wstring typeText;
     if (SHGetFileInfoW(item.fullPath.c_str(), attrs, &sfi, sizeof(sfi),
-                       SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES)) {
-        return sfi.szTypeName;
+                       SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) &&
+        sfi.szTypeName[0] != L'\0') {
+        typeText = sfi.szTypeName;
+    } else {
+        typeText = item.isFolder ? L"文件夹" : L"文件";
     }
-    return item.isFolder ? L"文件夹" : L"文件";
+
+    if (useCache) {
+        std::lock_guard<std::mutex> lock(cacheMtx);
+        if (typeCache.size() >= 2048) {
+            typeCache.clear();
+        }
+        typeCache.emplace(std::move(cacheKey), typeText);
+    }
+    return typeText;
 }
 
 class CEnumResultIDList final : public IEnumIDList {
@@ -128,7 +186,12 @@ public:
     }
 
     IFACEMETHODIMP Skip(ULONG celt) override {
-        m_index = (m_index + celt < m_items.size()) ? (m_index + celt) : m_items.size();
+        const size_t remaining = m_items.size() - m_index;
+        if (celt > remaining) {
+            m_index = m_items.size();
+            return S_FALSE;
+        }
+        m_index += celt;
         return S_OK;
     }
 
@@ -142,10 +205,18 @@ public:
         std::vector<PITEMID_CHILD> copy;
         copy.reserve(m_items.size());
         for (auto* p : m_items) {
-            copy.push_back(ILCloneChild(p));
+            PITEMID_CHILD c = ILCloneChild(p);
+            if (!c) {
+                for (auto* q : copy) ILFree(q);
+                return E_OUTOFMEMORY;
+            }
+            copy.push_back(c);
         }
         auto* cloned = new (std::nothrow) CEnumResultIDList(std::move(copy));
-        if (!cloned) return E_OUTOFMEMORY;
+        if (!cloned) {
+            for (auto* q : copy) ILFree(q); // vector is only moved-from on success
+            return E_OUTOFMEMORY;
+        }
         cloned->m_index = m_index;
         *ppenum = cloned;
         return S_OK;
@@ -157,11 +228,60 @@ private:
     size_t m_index = 0;
 };
 
+// Process-wide override map for live search-as-you-type:
+// If Windows 10 CDefCollection caches the initial QueryFolder PIDL across Refresh() calls
+// and re-binds it via BindToObject, BindToObject picks up the latest live query for that view.
+std::mutex g_liveOverrideMtx;
+std::unordered_map<std::wstring, std::wstring> g_liveQueryOverrides;
+
+std::wstring MakeLiveOverrideKey(const std::wstring& scopeDir, const std::wstring& initialQuery) {
+    return scopeDir + L"\x1F" + initialQuery;
+}
+
+class CEverythingViewCallback final : public IShellFolderViewCB {
+public:
+    CEverythingViewCallback() { DllAddRef(); }
+    ~CEverythingViewCallback() { DllRelease(); }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IShellFolderViewCB)) {
+            *ppv = static_cast<IShellFolderViewCB*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    IFACEMETHODIMP_(ULONG) AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&m_ref));
+    }
+
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG r = static_cast<ULONG>(InterlockedDecrement(&m_ref));
+        if (r == 0) delete this;
+        return r;
+    }
+
+    IFACEMETHODIMP MessageSFVCB(UINT uMsg, WPARAM, LPARAM lParam) override {
+        if (uMsg == SFVM_DEFVIEWMODE && lParam) {
+            *reinterpret_cast<FOLDERVIEWMODE*>(lParam) = FVM_DETAILS;
+            return S_OK;
+        }
+        return E_NOTIMPL;
+    }
+
+private:
+    LONG m_ref = 1;
+};
+
 class CEverythingSearchFolder final
     : public IShellFolder2,
       public IPersistFolder2,
       public IExplorerPaneVisibility,
-      public IFolderType {
+      public IFolderType,
+      public IEverythingLiveSearch {
 public:
     CEverythingSearchFolder(
         bool isQueryNode = false,
@@ -170,6 +290,7 @@ public:
         std::wstring scopeDir = {})
         : m_isQueryNode(isQueryNode),
           m_query(std::move(query)),
+          m_initialQuery(m_query),
           m_title(std::move(title)),
           m_scopeDir(std::move(scopeDir)) {
         DllAddRef();
@@ -209,6 +330,15 @@ public:
             AddRef();
             return S_OK;
         }
+        if (IsEqualIID(riid, __uuidof(IEverythingLiveSearch))) {
+            if (!m_isQueryNode) {
+                *ppv = nullptr;
+                return E_NOINTERFACE;
+            }
+            *ppv = static_cast<IEverythingLiveSearch*>(this);
+            AddRef();
+            return S_OK;
+        }
         *ppv = nullptr;
         return E_NOINTERFACE;
     }
@@ -232,25 +362,24 @@ public:
 
     // IPersistFolder
     IFACEMETHODIMP Initialize(PCIDLIST_ABSOLUTE pidl) override {
-        if (m_pidlRoot) {
-            ILFree(m_pidlRoot);
-            m_pidlRoot = nullptr;
-        }
-        if (pidl) {
-            m_pidlRoot = ILCloneFull(pidl);
-            if (!m_pidlRoot) return E_OUTOFMEMORY;
-        }
+        PIDLIST_ABSOLUTE fresh = pidl ? ILCloneFull(pidl) : nullptr;
+        if (pidl && !fresh) return E_OUTOFMEMORY;
+        AcquireSRWLockExclusive(&m_rootLock);
+        PIDLIST_ABSOLUTE old = m_pidlRoot;
+        m_pidlRoot = fresh;
+        ReleaseSRWLockExclusive(&m_rootLock);
+        if (old) ILFree(old);
         return S_OK;
     }
 
     // IPersistFolder2
     IFACEMETHODIMP GetCurFolder(PIDLIST_ABSOLUTE* ppidl) override {
         if (!ppidl) return E_POINTER;
-        if (!m_pidlRoot) {
-            *ppidl = nullptr;
-            return S_FALSE;
-        }
-        *ppidl = ILCloneFull(m_pidlRoot);
+        AcquireSRWLockShared(&m_rootLock);
+        *ppidl = m_pidlRoot ? ILCloneFull(m_pidlRoot) : nullptr;
+        const bool had = (m_pidlRoot != nullptr);
+        ReleaseSRWLockShared(&m_rootLock);
+        if (!had) return S_FALSE;
         return *ppidl ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -270,6 +399,80 @@ public:
         if (!pftid) return E_POINTER;
         *pftid = m_isQueryNode ? FOLDERTYPEID_GenericSearchResults : FOLDERTYPEID_Generic;
         return S_OK;
+    }
+
+    // IEverythingLiveSearch — in-place query update for live search-as-you-type
+    IFACEMETHODIMP UpdateKeyword(LPCWSTR pszKeyword) override {
+        if (!m_isQueryNode) return E_FAIL;
+        std::wstring kw = pszKeyword ? pszKeyword : L"";
+        std::wstring newQuery;
+        std::wstring newTitle;
+        std::wstring scopeCopy;
+        std::wstring initQueryCopy;
+        {
+            AcquireSRWLockExclusive(&m_queryLock);
+            m_keyword = kw;
+            if (kw.empty() && m_scopeDir.empty()) {
+                m_query.clear();
+            } else {
+                m_query = BuildEverythingQuery(m_scopeDir, kw);
+            }
+            m_title = L"Everything: " + (kw.empty() ? m_scopeDir : kw);
+            newQuery = m_query;
+            newTitle = m_title;
+            scopeCopy = m_scopeDir;
+            initQueryCopy = m_initialQuery;
+            ReleaseSRWLockExclusive(&m_queryLock);
+        }
+
+        // Update override map so even if CDefCollection re-binds the cached initial PIDL,
+        // BindToObject will construct the refreshed folder with the latest query.
+        {
+            std::lock_guard<std::mutex> lock(g_liveOverrideMtx);
+            if (g_liveQueryOverrides.size() >= 128) {
+                g_liveQueryOverrides.clear();
+            }
+            g_liveQueryOverrides[MakeLiveOverrideKey(scopeCopy, initQueryCopy)] = newQuery;
+        }
+
+        // Critical: Windows 10 DefView (CDefCollection) enumerates asynchronously by calling
+        // IPersistFolder2::GetCurFolder() -> SHBindToObject(m_pidlRoot) on a worker thread.
+        // We MUST rebuild m_pidlRoot with the new QueryFolderChildPidl so Refresh() enumerates
+        // the updated query instead of the stale initial PIDL!
+        PIDLIST_ABSOLUTE parentRoot = nullptr;
+        if (SUCCEEDED(GetCurFolder(&parentRoot)) && parentRoot) {
+            if (ILRemoveLastID(parentRoot)) {
+                PITEMID_CHILD newChild = CreateQueryFolderChildPidl(newQuery, newTitle, scopeCopy);
+                if (newChild) {
+                    PIDLIST_ABSOLUTE newRoot = ILCombine(parentRoot, newChild);
+                    ILFree(newChild);
+                    if (newRoot) {
+                        Initialize(newRoot);
+                        ILFree(newRoot);
+                    }
+                }
+            }
+            ILFree(parentRoot);
+        }
+        return S_OK;
+    }
+
+    IFACEMETHODIMP GetCurrentKeyword(BSTR* pbstrKeyword) override {
+        if (!pbstrKeyword) return E_POINTER;
+        AcquireSRWLockShared(&m_queryLock);
+        std::wstring kw = m_keyword;
+        ReleaseSRWLockShared(&m_queryLock);
+        *pbstrKeyword = SysAllocString(kw.c_str());
+        return *pbstrKeyword ? S_OK : E_OUTOFMEMORY;
+    }
+
+    IFACEMETHODIMP GetScopeDir(BSTR* pbstrScopeDir) override {
+        if (!pbstrScopeDir) return E_POINTER;
+        AcquireSRWLockShared(&m_queryLock);
+        std::wstring scope = m_scopeDir;
+        ReleaseSRWLockShared(&m_queryLock);
+        *pbstrScopeDir = SysAllocString(scope.c_str());
+        return *pbstrScopeDir ? S_OK : E_OUTOFMEMORY;
     }
 
     // IShellFolder
@@ -301,9 +504,15 @@ public:
         *ppenumIDList = nullptr;
 
         std::vector<PITEMID_CHILD> pidls;
-        if (m_isQueryNode && !m_query.empty()) {
-            Log(L"CEverythingSearchFolder::EnumObjects query='%s'", m_query.c_str());
-            SearchQueryResponse resp = QueryEverything14(m_query, 500, 2500);
+        std::wstring localQuery;
+        if (m_isQueryNode) {
+            AcquireSRWLockShared(&m_queryLock);
+            localQuery = m_query;
+            ReleaseSRWLockShared(&m_queryLock);
+        }
+        if (m_isQueryNode && !localQuery.empty()) {
+            Log(L"CEverythingSearchFolder::EnumObjects query='%s'", localQuery.c_str());
+            SearchQueryResponse resp = QueryEverything14(localQuery, 500, 2500);
             if (resp.ok) {
                 const bool wantFolders = (grfFlags & SHCONTF_FOLDERS) != 0;
                 const bool wantNonFolders = (grfFlags & SHCONTF_NONFOLDERS) != 0;
@@ -317,7 +526,10 @@ public:
         }
 
         auto* enumerator = new (std::nothrow) CEnumResultIDList(std::move(pidls));
-        if (!enumerator) return E_OUTOFMEMORY;
+        if (!enumerator) {
+            for (auto* p : pidls) ILFree(p); // not moved-from when allocation failed
+            return E_OUTOFMEMORY;
+        }
         *ppenumIDList = enumerator;
         return S_OK;
     }
@@ -331,13 +543,23 @@ public:
         if (!m_isQueryNode) {
             std::wstring query, title, scopeDir;
             if (ParseQueryFolderChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl), query, title, &scopeDir)) {
-                auto* sub = new (std::nothrow) CEverythingSearchFolder(true, query, title, scopeDir);
+                std::wstring effectiveQuery = query;
+                {
+                    std::lock_guard<std::mutex> lock(g_liveOverrideMtx);
+                    auto it = g_liveQueryOverrides.find(MakeLiveOverrideKey(scopeDir, query));
+                    if (it != g_liveQueryOverrides.end()) {
+                        effectiveQuery = it->second;
+                    }
+                }
+                auto* sub = new (std::nothrow) CEverythingSearchFolder(true, effectiveQuery, title, scopeDir);
                 if (!sub) return E_OUTOFMEMORY;
 
-                if (m_pidlRoot) {
+                {
                     PITEMID_CHILD first = ILCloneFirst(pidl);
                     if (first) {
-                        PIDLIST_ABSOLUTE full = ILCombine(m_pidlRoot, first);
+                        AcquireSRWLockShared(&m_rootLock);
+                        PIDLIST_ABSOLUTE full = m_pidlRoot ? ILCombine(m_pidlRoot, first) : nullptr;
+                        ReleaseSRWLockShared(&m_rootLock);
                         ILFree(first);
                         if (full) {
                             sub->Initialize(full);
@@ -364,6 +586,8 @@ public:
         // delegates directly to the real filesystem folder!
         SearchResultItem item{};
         if (ParseResultItemChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl), item)) {
+            PCUIDLIST_RELATIVE nextSeg = ILNext(pidl);
+            if (nextSeg && !ILIsEmpty(nextSeg)) return E_INVALIDARG; // result items have no sub-segments
             PIDLIST_ABSOLUTE realPidl = nullptr;
             HRESULT hr = SHParseDisplayName(item.fullPath.c_str(), pbc, &realPidl, 0, nullptr);
             if (SUCCEEDED(hr) && realPidl) {
@@ -371,7 +595,7 @@ public:
                 ILFree(realPidl);
                 return hr;
             }
-            return hr;
+            return FAILED(hr) ? hr : E_FAIL;
         }
 
         return E_INVALIDARG;
@@ -386,10 +610,22 @@ public:
         LPARAM lParam, PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) override {
         if (!pidl1 || !pidl2) return E_INVALIDARG;
 
+        // EES-017: define a deterministic strict weak ordering across all PIDL types
         SearchResultItem a{}, b{};
-        bool okA = ParseResultItemChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl1), a);
-        bool okB = ParseResultItemChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl2), b);
-        if (okA && okB) {
+        bool isResA = ParseResultItemChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl1), a);
+        bool isResB = ParseResultItemChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl2), b);
+
+        std::wstring q1, t1, s1, q2, t2, s2;
+        bool isQryA = !isResA && ParseQueryFolderChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl1), q1, t1, &s1);
+        bool isQryB = !isResB && ParseQueryFolderChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl2), q2, t2, &s2);
+
+        const int rankA = isQryA ? 0 : (isResA ? 1 : 2);
+        const int rankB = isQryB ? 0 : (isResB ? 1 : 2);
+        if (rankA != rankB) {
+            return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(rankA < rankB ? -1 : 1));
+        }
+
+        if (isResA && isResB) {
             // Folders first
             if (a.isFolder != b.isFolder) {
                 return MAKE_HRESULT(SEVERITY_SUCCESS, 0, a.isFolder ? static_cast<USHORT>(-1) : 1);
@@ -421,14 +657,22 @@ public:
             return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(cmp < 0 ? -1 : (cmp > 0 ? 1 : 0)));
         }
 
-        std::wstring q1, t1, q2, t2;
-        if (ParseQueryFolderChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl1), q1, t1) &&
-            ParseQueryFolderChildPidl(reinterpret_cast<PCUITEMID_CHILD>(pidl2), q2, t2)) {
+        if (isQryA && isQryB) {
             int cmp = _wcsicmp(q1.c_str(), q2.c_str());
+            if (cmp == 0) cmp = _wcsicmp(s1.c_str(), s2.c_str());
+            if (cmp == 0) cmp = _wcsicmp(t1.c_str(), t2.c_str());
             return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(cmp < 0 ? -1 : (cmp > 0 ? 1 : 0)));
         }
 
-        return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
+        // Unknown/unparsed PIDLs: compare by raw length then bytes
+        USHORT cb1 = 0, cb2 = 0;
+        std::memcpy(&cb1, pidl1, sizeof(USHORT));
+        std::memcpy(&cb2, pidl2, sizeof(USHORT));
+        if (cb1 != cb2) {
+            return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(cb1 < cb2 ? -1 : 1));
+        }
+        int cmp = (cb1 > 0) ? std::memcmp(pidl1, pidl2, cb1) : 0;
+        return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(cmp < 0 ? -1 : (cmp > 0 ? 1 : 0)));
     }
 
     IFACEMETHODIMP CreateViewObject(HWND hwndOwner, REFIID riid, void** ppv) override {
@@ -436,11 +680,17 @@ public:
         *ppv = nullptr;
 
         if (IsEqualIID(riid, IID_IShellView)) {
+            if (m_isQueryNode && hwndOwner) {
+                NotifySearchViewCreated(hwndOwner);
+            }
             SFV_CREATE sfv{};
             sfv.cbSize = sizeof(sfv);
             sfv.pshf = static_cast<IShellFolder*>(this);
+            auto* viewCb = new (std::nothrow) CEverythingViewCallback();
+            sfv.psfvcb = viewCb;
             IShellView* psv = nullptr;
             HRESULT hr = SHCreateShellFolderView(&sfv, &psv);
+            if (viewCb) viewCb->Release();
             if (SUCCEEDED(hr) && psv) {
                 *ppv = psv;
             }
@@ -452,11 +702,15 @@ public:
             return S_OK;
         }
         if (IsEqualIID(riid, IID_IContextMenu)) {
+            PIDLIST_ABSOLUTE localRoot = nullptr;
+            GetCurFolder(&localRoot);
             DEFCONTEXTMENU dcm{};
             dcm.hwnd = hwndOwner;
-            dcm.pidlFolder = m_pidlRoot;
+            dcm.pidlFolder = localRoot;
             dcm.psf = static_cast<IShellFolder*>(this);
-            return SHCreateDefaultContextMenu(&dcm, riid, ppv);
+            HRESULT hr = SHCreateDefaultContextMenu(&dcm, riid, ppv);
+            if (localRoot) ILFree(localRoot);
+            return hr;
         }
         return E_NOINTERFACE;
     }
@@ -473,8 +727,8 @@ public:
         for (UINT i = 0; i < cidl; ++i) {
             SearchResultItem item{};
             if (ParseResultItemChildPidl(apidl[i], item)) {
-                SFGAOF attrs = SFGAO_CANCOPY | SFGAO_CANMOVE | SFGAO_CANDELETE |
-                               SFGAO_CANRENAME | SFGAO_HASPROPSHEET | SFGAO_FILESYSTEM;
+                // No SFGAO_CANRENAME (SetNameOf unimplemented) and no SFGAO_FILESYSTEM (virtual items)
+                SFGAOF attrs = SFGAO_CANCOPY | SFGAO_CANMOVE | SFGAO_CANDELETE | SFGAO_HASPROPSHEET;
                 if (item.isFolder) {
                     attrs |= SFGAO_FOLDER | SFGAO_HASSUBFOLDER;
                 }
@@ -495,6 +749,12 @@ public:
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
         if (cidl == 0 || !apidl) return E_INVALIDARG;
+        for (UINT i = 1; i < cidl; ++i) {
+            if (IsValidPidlItem(apidl[0], PidlItemType::QueryFolder) !=
+                IsValidPidlItem(apidl[i], PidlItemType::QueryFolder)) {
+                return E_INVALIDARG;
+            }
+        }
 
         // If the child is a QueryFolder node, provide standard Folder associations / context menu
         // so ShellExecuteExW(SEE_MASK_IDLIST) and Explorer can open it as a native folder!
@@ -510,15 +770,18 @@ public:
                 if (RegOpenKeyExW(HKEY_CLASSES_ROOT, L"Folder", 0, KEY_READ, &hKeys[0]) == ERROR_SUCCESS) {
                     cKeys = 1;
                 }
+                PIDLIST_ABSOLUTE localRoot = nullptr;
+                GetCurFolder(&localRoot);
                 DEFCONTEXTMENU dcm{};
                 dcm.hwnd = hwndOwner;
-                dcm.pidlFolder = m_pidlRoot;
+                dcm.pidlFolder = localRoot;
                 dcm.psf = static_cast<IShellFolder*>(this);
                 dcm.cidl = cidl;
                 dcm.apidl = apidl;
                 dcm.cKeys = cKeys;
                 dcm.aKeys = cKeys ? hKeys : nullptr;
                 HRESULT hr = SHCreateDefaultContextMenu(&dcm, riid, ppv);
+                if (localRoot) ILFree(localRoot);
                 if (cKeys) RegCloseKey(hKeys[0]);
                 return hr;
             }
@@ -616,15 +879,18 @@ public:
                 ++cKeys;
             }
 
+            PIDLIST_ABSOLUTE localRoot = nullptr;
+            GetCurFolder(&localRoot);
             DEFCONTEXTMENU dcm{};
             dcm.hwnd = hwndOwner;
-            dcm.pidlFolder = m_pidlRoot;
+            dcm.pidlFolder = localRoot;
             dcm.psf = static_cast<IShellFolder*>(this);
             dcm.cidl = cidl;
             dcm.apidl = apidl;
             dcm.cKeys = cKeys;
             dcm.aKeys = cKeys ? hKeys : nullptr;
             HRESULT hr = SHCreateDefaultContextMenu(&dcm, riid, ppv);
+            if (localRoot) ILFree(localRoot);
             for (UINT i = 0; i < cKeys; ++i) {
                 RegCloseKey(hKeys[i]);
             }
@@ -646,8 +912,12 @@ public:
         IShellFolder* realParent = nullptr;
         PCUITEMID_CHILD realChild = nullptr;
         HRESULT hr = SHBindToParent(realPidls[0], IID_PPV_ARGS(&realParent), &realChild);
-        if (SUCCEEDED(hr) && realParent && realChild) {
-            hr = realParent->GetUIObjectOf(hwndOwner, 1, &realChild, riid, rgfReserved, ppv);
+        if (SUCCEEDED(hr) && realParent) {
+            if (realChild) {
+                hr = realParent->GetUIObjectOf(hwndOwner, 1, &realChild, riid, rgfReserved, ppv);
+            } else {
+                hr = E_FAIL;
+            }
             realParent->Release();
         }
         freeRealPidls();
@@ -728,6 +998,22 @@ public:
 
         SearchResultItem item{};
         if (!ParseResultItemChildPidl(pidl, item)) {
+            std::wstring query, title, scopeDir;
+            if (ParseQueryFolderChildPidl(pidl, query, title, &scopeDir)) {
+                if (IsEqualPropertyKey(*pscid, PKEY_ItemNameDisplay)) {
+                    return InitVariantFromString(title.c_str(), pv);
+                }
+                if (IsEqualPropertyKey(*pscid, PKEY_ItemFolderPathDisplay)) {
+                    return InitVariantFromString(scopeDir.c_str(), pv);
+                }
+                if (IsEqualPropertyKey(*pscid, PKEY_ParsingPath)) {
+                    return InitVariantFromString(query.c_str(), pv);
+                }
+                if (IsEqualPropertyKey(*pscid, PKEY_ItemTypeText)) {
+                    return InitVariantFromString(L"搜索文件夹", pv);
+                }
+                return E_NOTIMPL;
+            }
             return E_INVALIDARG;
         }
 
@@ -795,6 +1081,15 @@ public:
 
         SearchResultItem item{};
         if (!ParseResultItemChildPidl(pidl, item)) {
+            std::wstring query, title, scopeDir;
+            if (ParseQueryFolderChildPidl(pidl, query, title, &scopeDir)) {
+                switch (iColumn) {
+                    case kColName:   return StringToStrRet(title, &psd->str);
+                    case kColFolder: return StringToStrRet(scopeDir, &psd->str);
+                    case kColType:   return StringToStrRet(L"搜索文件夹", &psd->str);
+                    default:         return StringToStrRet(L"", &psd->str);
+                }
+            }
             return E_INVALIDARG;
         }
 
@@ -829,8 +1124,12 @@ public:
 private:
     LONG m_ref = 1;
     PIDLIST_ABSOLUTE m_pidlRoot = nullptr;
+    SRWLOCK m_rootLock = SRWLOCK_INIT;
+    SRWLOCK m_queryLock = SRWLOCK_INIT;
     bool m_isQueryNode = false;
     std::wstring m_query;
+    std::wstring m_initialQuery;
+    std::wstring m_keyword;
     std::wstring m_title;
     std::wstring m_scopeDir;
 };
@@ -858,6 +1157,10 @@ PIDLIST_ABSOLUTE CreateEverythingSearchAbsolutePidl(
     }
 
     std::wstring query = BuildEverythingQuery(scopeDir, keyword);
+    {
+        std::lock_guard<std::mutex> lock(g_liveOverrideMtx);
+        g_liveQueryOverrides.erase(MakeLiveOverrideKey(scopeDir, query));
+    }
     std::wstring title = L"Everything: " + (keyword.empty() ? scopeDir : keyword);
     PITEMID_CHILD childPidl = CreateQueryFolderChildPidl(query, title, scopeDir);
     if (!childPidl) {
